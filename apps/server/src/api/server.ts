@@ -24,6 +24,7 @@ export interface CreateServerOptions {
   llmProvider?: LlmProvider | null;
   staticDir?: string;
   onEventEnqueued?: () => void;
+  onConnectionOrJoin?: () => void;
   connectRetryDelayMs?: number;
 }
 
@@ -160,6 +161,7 @@ export function buildServer(options: CreateServerOptions): ServerHandle {
         runId: event.run_id,
         n: event.n,
       });
+      options.onConnectionOrJoin?.();
       return reply.status(200).send({
         ok: true,
         kind: event.kind,
@@ -176,6 +178,7 @@ export function buildServer(options: CreateServerOptions): ServerHandle {
     });
 
     if (result.shouldConnectBank && options.cityClient) {
+      options.onConnectionOrJoin?.();
       trackBackgroundTask(
         connectBankWithRetry(
           options.cityClient,

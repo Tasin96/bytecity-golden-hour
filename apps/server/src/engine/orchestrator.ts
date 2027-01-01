@@ -25,9 +25,9 @@ import { extractPdfText } from "../rules/pdf.js";
 import { selectMatchingRuleCards } from "../rules/ruleCards.js";
 import {
   applyRunRuleChange,
+  ensureRulesSynced,
   loadRunRuleContext,
   recordLlmCall,
-  syncCityDocuments,
   type RunRuleContext,
 } from "../rules/sync.js";
 import {
@@ -999,6 +999,22 @@ export async function recomputeAndActOnCase(
     loadRunRuleContext(ctx.pool, caseRow.runUid, currentCityIso),
   ]);
 
+  if (ruleContext.cards.length === 0 && ctx.llmProvider) {
+    try {
+      await ensureRulesSynced({
+        cityClient: ctx.cityClient,
+        pool: ctx.pool,
+        llmProvider: ctx.llmProvider,
+      });
+      ruleContext = await loadRunRuleContext(ctx.pool, caseRow.runUid, currentCityIso);
+    } catch (err) {
+      logger.warn("orchestrator", "On-demand rule sync failed inside case recompute", {
+        caseUid,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   if (messages.length === 0) return;
 
   // Closed cases only stay actionable if any freeze is currently UNDER_REVIEW
@@ -1896,22 +1912,16 @@ export async function processQueuedJob(
 
   if (event.kind === "RUN_STARTED") {
     if (ctx.llmProvider) {
-      const cardCountRes = await ctx.pool.query<{ cnt: number }>(
-        `SELECT count(*)::int AS cnt FROM rule_cards`
-      );
-      if ((cardCountRes.rows[0]?.cnt ?? 0) === 0) {
-        try {
-          await syncCityDocuments({
-            cityClient: ctx.cityClient,
-            pool: ctx.pool,
-            llmProvider: ctx.llmProvider,
-            concurrency: 4,
-          });
-        } catch (err) {
-          logger.warn("orchestrator", "Fallback rule sync on RUN_STARTED failed", {
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
+      try {
+        await ensureRulesSynced({
+          cityClient: ctx.cityClient,
+          pool: ctx.pool,
+          llmProvider: ctx.llmProvider,
+        });
+      } catch (err) {
+        logger.warn("orchestrator", "Rule sync on RUN_STARTED failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
     }
     try {
@@ -2182,7 +2192,15 @@ export async function processQueuedJob(
 
     // Check pure Q&A / spam / privacy-only non-theft inquiry
     if (isPureQuestionOrSpam(claim, event.text, event.transfer_ref)) {
-      const ruleContext = await loadRunRuleContext(ctx.pool, job.runUid, event.at);
+      let ruleContext = await loadRunRuleContext(ctx.pool, job.runUid, event.at);
+      if (ruleContext.docs.length === 0 && ctx.llmProvider) {
+        await ensureRulesSynced({
+          cityClient: ctx.cityClient,
+          pool: ctx.pool,
+          llmProvider: ctx.llmProvider,
+        }).catch(() => undefined);
+        ruleContext = await loadRunRuleContext(ctx.pool, job.runUid, event.at);
+      }
       const qa = await generateQuestionReply({
         questionText: `${event.text}\n${attExtract.combinedText}`.trim(),
         bankId: event.bank,

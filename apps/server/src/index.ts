@@ -10,7 +10,7 @@ import { InvestigationWorker } from "./engine/worker.js";
 import { PgInboxStore } from "./events/inbox.js";
 import { OpenAiCompatibleLlmProvider } from "./llm/provider.js";
 import { logger } from "./records/logger.js";
-import { syncCityDocuments } from "./rules/sync.js";
+import { ensureRulesSynced } from "./rules/sync.js";
 
 function resolveWebDistDir(): string | undefined {
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
@@ -78,6 +78,15 @@ async function main(): Promise<void> {
     concurrency: 4,
   });
 
+  const triggerBackgroundRuleSync = () => {
+    if (isPlaceholderSecret(config.CITY_KEY) || !llmProvider) return;
+    ensureRulesSynced({ cityClient, pool, llmProvider }).catch((err) => {
+      logger.warn("boot", "Background rule document sync failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+  };
+
   const { app } = buildServer({
     cityKey: config.CITY_KEY,
     cityUrl: config.CITY_URL,
@@ -88,6 +97,7 @@ async function main(): Promise<void> {
     llmProvider,
     staticDir: resolveWebDistDir(),
     onEventEnqueued: () => worker.wakeUp(),
+    onConnectionOrJoin: triggerBackgroundRuleSync,
   });
 
   await app.listen({ port: config.PORT, host: config.HOST });
@@ -97,13 +107,7 @@ async function main(): Promise<void> {
     cityUrl: config.CITY_URL,
   });
 
-  if (!isPlaceholderSecret(config.CITY_KEY) && llmProvider) {
-    syncCityDocuments({ cityClient, pool, llmProvider, concurrency: 4 }).catch((err) => {
-      logger.warn("boot", "Background initial document sync failed", {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    });
-  }
+  triggerBackgroundRuleSync();
 
   await worker.recoverOnStartup();
   worker.start();

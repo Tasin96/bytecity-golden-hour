@@ -308,6 +308,42 @@ export async function syncCityDocuments(params: {
   return summary;
 }
 
+const inFlightRuleSyncByPool = new WeakMap<DbPool, Promise<void>>();
+
+/**
+ * Ensures authorized /v1/documents are synced & compiled once into `rule_cards`,
+ * sharing one in-flight promise per DbPool so concurrent RUN_STARTED / MESSAGE workers wait cleanly.
+ */
+export async function ensureRulesSynced(params: {
+  cityClient: ByteCityClient;
+  pool: DbPool;
+  llmProvider: LlmProvider;
+}): Promise<void> {
+  const { cityClient, pool, llmProvider } = params;
+  const check = await pool.query<{ has_cards: boolean }>(
+    `SELECT EXISTS(SELECT 1 FROM rule_cards) AS has_cards`
+  );
+  if (check.rows[0]?.has_cards) return;
+
+  let inflight = inFlightRuleSyncByPool.get(pool);
+  if (!inflight) {
+    inflight = syncCityDocuments({
+      cityClient,
+      pool,
+      llmProvider,
+      concurrency: 4,
+    })
+      .then(() => undefined)
+      .finally(() => {
+        if (inFlightRuleSyncByPool.get(pool) === inflight) {
+          inFlightRuleSyncByPool.delete(pool);
+        }
+      });
+    inFlightRuleSyncByPool.set(pool, inflight);
+  }
+  await inflight;
+}
+
 /**
  * Compiles & stores a runtime RULE_CHANGE document scoped strictly to `runUid`.
  */
