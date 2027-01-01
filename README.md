@@ -13,7 +13,7 @@ Golden Hour is an event-driven cross-bank fraud investigation engine and multi-b
 |---|---|---|
 | Shared Contracts | [`packages/shared`](packages/shared) | Strict Zod schemas & types for Byte City events, bank IDs, accounts, transfers, freeze actions, claims, and case verdicts. |
 | Server & Worker | [`apps/server`](apps/server) | Fastify 5 HTTP API (`/events`, `/api/*`, static SPA), PostgreSQL 18 migrations & `SKIP LOCKED` job queue, rule compiler, scanned-PDF vision OCR, FIFO stolen-fund tracer, behavioral scoring engine, transactional outbox, and orchestrator. |
-| Analyst & Admin UI | [`apps/web`](apps/web) | React 19 + Vite + Tailwind web portal featuring real-time SSE case streams, interactive SVG `MoneyMap` flow graph, evidence/timeline audit, LLM spend telemetry, bank notice governance with prompt-injection guardrails, and Admin partner bank approval. |
+| Analyst & Admin UI | [`apps/web`](apps/web) | React 19 + Vite + Tailwind + React Router + TanStack Query console featuring 3s live polling, interactive React Flow `MoneyMap`, rule document Text/PDF side drawer, timeline/evidence audit, LLM spend telemetry, bank notice guardrails, and Admin bank access control. |
 | Architecture Diagrams | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Mermaid system topology, outbox recovery sequence, rule precedence state machine, and RBAC boundary diagrams. |
 | Engineering Log | [`docs/DECISIONS.md`](docs/DECISIONS.md) | Architectural decisions, threat boundaries, rule precedence (`CN-01`), and tracing tradeoffs. |
 
@@ -60,7 +60,7 @@ The unified Fastify server listens on `http://0.0.0.0:3000`:
 
 ---
 
-## Docker Compose Deployment
+## Docker Compose & Cloud Blueprint Deployment
 
 Ensure `.env` sets `POSTGRES_PASSWORD`, `DATABASE_URL` (pointing to host `postgres` inside Compose), and Byte City / LLM credentials:
 
@@ -69,3 +69,4 @@ docker compose up -d --build
 ```
 - Built-in `migrate.ts` idempotently initializes all PostgreSQL tables and seeds `portal_banks` (`BCB`, `NEON` approved; `DOEL`, `OHB`, `SKY` pending Admin approval) on startup.
 - On startup, Golden Hour syncs authorized Byte City documents (`/v1/documents`) and compiles structured `rule_cards`.
+- For Render cloud deployment, apply [`render.yaml`](render.yaml) (Docker web service + managed PostgreSQL with TLS auto-detection via `DATABASE_SSL=true`).

@@ -14,12 +14,79 @@ export interface OfficerCorrectionHint {
   suggestedAdjustment: "up" | "down";
 }
 
+export interface StoredOfficerCorrection extends OfficerCorrectionHint {
+  accountId: string | null;
+  signalSignature: {
+    accountId?: string;
+    tier?: string;
+    reasonCodes?: string[];
+  } | null;
+}
+
 export interface AccountVerdict {
   tier: VerdictTier;
   score: number;
   reasons: DecisionReason[];
   unknowns: string[];
   appliedCorrectionIds: string[];
+}
+
+export function computeActiveSignalCodes(signals: AccountSignals): string[] {
+  const codes: string[] = [];
+  if (signals.commercialDispute) codes.push("COMMERCIAL_DISPUTE");
+  if (signals.storyMatchesRecords === true) codes.push("STORY_MATCHES");
+  else if (signals.storyMatchesRecords === false) codes.push("STORY_CONTRADICTS");
+  if (signals.fastForwardMinutes !== null) {
+    if (signals.fastForwardMinutes <= 5) codes.push("FAST_FORWARD_5M");
+    else if (signals.fastForwardMinutes <= 15) codes.push("FAST_FORWARD_15M");
+    else if (signals.fastForwardMinutes <= 30) codes.push("FAST_FORWARD_30M");
+  }
+  if (signals.forwardRatio !== null) {
+    if (signals.forwardRatio >= 0.8) codes.push("HIGH_FORWARD_RATIO");
+    else if (signals.forwardRatio >= 0.5) codes.push("MODERATE_FORWARD_RATIO");
+  }
+  if (signals.distinctVictimSenders > 1) codes.push("MULTIPLE_VICTIMS");
+  if (signals.isNewOrDormant) codes.push("NEW_OR_DORMANT");
+  if (signals.cashOutDetected) codes.push("CASH_OUT_BEHAVIOUR");
+  if (signals.longNormalHistory) codes.push("LONG_NORMAL_HISTORY");
+  if (signals.similarPastPayments) codes.push("SIMILAR_PAST_PAYMENTS");
+  if (signals.merchantPattern) codes.push("MERCHANT_PATTERN");
+  if (signals.plausibleTrade) codes.push("PLAUSIBLE_TRADE");
+  return codes;
+}
+
+export function filterSimilarCorrections(
+  candidates: StoredOfficerCorrection[],
+  context?: { accountId?: string | null; signals?: AccountSignals }
+): OfficerCorrectionHint[] {
+  if (!context) return [];
+  const activeSet = context.signals ? new Set(computeActiveSignalCodes(context.signals)) : new Set<string>();
+  const targetAcc = context.accountId?.trim().toUpperCase() ?? null;
+
+  const matched: OfficerCorrectionHint[] = [];
+  for (const corr of candidates) {
+    const corrAcc = (corr.accountId ?? corr.signalSignature?.accountId ?? "").trim().toUpperCase();
+    if (targetAcc && corrAcc && targetAcc === corrAcc) {
+      matched.push(corr);
+      continue;
+    }
+
+    const sigCodes = (corr.signalSignature?.reasonCodes ?? []).filter(
+      (c) => !c.startsWith("OFFICER_CORRECTION_") && c !== "STORY_MATCHES"
+    );
+    if (sigCodes.length === 0 || activeSet.size === 0) continue;
+
+    let overlap = 0;
+    for (const code of sigCodes) {
+      if (activeSet.has(code)) overlap += 1;
+    }
+    const minRequired = sigCodes.length === 1 ? 1 : 2;
+    if (overlap >= minRequired && overlap / sigCodes.length >= 0.45) {
+      matched.push(corr);
+    }
+  }
+
+  return matched.slice(0, 2);
 }
 
 export function evaluateAccountVerdict(

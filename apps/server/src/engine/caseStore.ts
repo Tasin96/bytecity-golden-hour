@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import type {
+  AccountSignals,
   BankId,
   CaseOutcome,
   CityTransfer,
@@ -12,7 +13,11 @@ import type {
 import type { z } from "zod";
 import type { DbPool } from "../db/pool.js";
 import type { AccountLedgerEntry } from "../trace/ledger.js";
-import type { OfficerCorrectionHint } from "../decide/verdict.js";
+import {
+  filterSimilarCorrections,
+  type DecisionReason,
+  type OfficerCorrectionHint,
+} from "../decide/verdict.js";
 
 export type CityMessageEvent = z.infer<typeof MessageEventSchema>;
 
@@ -542,7 +547,7 @@ export async function recordCaseDecision(
     bankId: BankId | null;
     tier: VerdictTier;
     score: number;
-    reasons: string[];
+    reasons: Array<DecisionReason | string>;
     docId: string | null;
     evidenceIds: string[];
     confidence: number;
@@ -577,27 +582,33 @@ export async function recordCaseDecision(
 
 export async function loadOfficerCorrections(
   pool: DbPool,
-  bankId: BankId
+  bankId: BankId,
+  context?: { accountId?: string | null; signals?: AccountSignals }
 ): Promise<OfficerCorrectionHint[]> {
   const res = await pool.query<{
     correction_id: string;
+    account_id: string | null;
+    signal_signature: { accountId?: string; tier?: string; reasonCodes?: string[] } | null;
     verdict_was_wrong: boolean;
     suggested_adjustment: "up" | "down";
     reason: string;
   }>(
-    `SELECT correction_id, verdict_was_wrong, suggested_adjustment, reason
+    `SELECT correction_id, account_id, signal_signature, verdict_was_wrong, suggested_adjustment, reason
      FROM officer_corrections
      WHERE bank_id = $1
      ORDER BY created_at DESC
-     LIMIT 20`,
+     LIMIT 30`,
     [bankId]
   );
-  return res.rows.map((r) => ({
+  const candidates = res.rows.map((r) => ({
     correctionId: r.correction_id,
+    accountId: r.account_id,
+    signalSignature: r.signal_signature,
     verdictWasWrong: r.verdict_was_wrong,
     suggestedAdjustment: r.suggested_adjustment,
     reason: r.reason,
   }));
+  return context ? filterSimilarCorrections(candidates, context) : candidates.slice(0, 2);
 }
 
 export async function updateCaseFields(

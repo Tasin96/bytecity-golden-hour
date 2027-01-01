@@ -792,7 +792,10 @@ async function processReleaseCase(params: {
     cityNowIso,
   });
 
-  const corrections = await loadOfficerCorrections(ctx.pool, acc.bank);
+  const corrections = await loadOfficerCorrections(ctx.pool, acc.bank, {
+    accountId: acc.account_id,
+    signals,
+  });
   const verdict = evaluateAccountVerdict(signals, unknowns, corrections);
 
   let llmMatches: boolean | null = null;
@@ -827,8 +830,16 @@ async function processReleaseCase(params: {
     tier: verdict.tier,
     score: verdict.score,
     reasons: [
-      ...verdict.reasons.map((r) => `${r.code}: ${r.explanation}`),
-      ...(llmMatches !== null ? [`STATEMENT_CHECK: matches=${llmMatches}`] : []),
+      ...verdict.reasons,
+      ...(llmMatches !== null
+        ? [
+            {
+              code: "STATEMENT_CHECK",
+              weight: llmMatches ? -25 : 25,
+              explanation: `Statement verification match=${llmMatches}`,
+            },
+          ]
+        : []),
     ],
     docId: null,
     evidenceIds: [...updatedEv.checkedAccounts, ...updatedEv.statementIds, ...updatedEv.txIds],
@@ -1515,7 +1526,10 @@ export async function recomputeAndActOnCase(
       linkedCaseCount: linkedPeers.length,
       cityNowIso: currentCityIso,
     });
-    const corrections = await loadOfficerCorrections(ctx.pool, entry.bankId);
+    const corrections = await loadOfficerCorrections(ctx.pool, entry.bankId, {
+      accountId: entry.accountId,
+      signals,
+    });
     const verdict = evaluateAccountVerdict(signals, unknowns, corrections);
 
     await saveAccountLedgerEntry(ctx.pool, {
@@ -1536,7 +1550,7 @@ export async function recomputeAndActOnCase(
       bankId: entry.bankId,
       tier: verdict.tier,
       score: verdict.score,
-      reasons: verdict.reasons.map((r) => `${r.code}: ${r.explanation}`),
+      reasons: verdict.reasons,
       docId: null,
       evidenceIds: entry.incomingTxIds,
       confidence: verdict.tier === "Strong" ? 0.92 : verdict.tier === "Uncertain" ? 0.65 : 0.3,

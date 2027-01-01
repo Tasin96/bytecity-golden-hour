@@ -26,6 +26,7 @@ import {
   updateCaseFields,
 } from "../engine/caseStore.js";
 import { submitCaseAction } from "../engine/outbox.js";
+import { VERDICT_THRESHOLDS } from "../decide/thresholds.js";
 import type { LlmProvider } from "../llm/provider.js";
 import { logger, maskPhoneNumbers, sanitizeForLog } from "../records/logger.js";
 import { validateBankNoticeSafe } from "../rules/notices.js";
@@ -106,6 +107,62 @@ function handleAuthError(
     });
   }
   throw err;
+}
+
+const CODE_WEIGHT_MAP: Record<string, number> = {
+  FAST_FORWARD_5M: VERDICT_THRESHOLDS.weights.fastForwardWithin5Min,
+  FAST_FORWARD_15M: VERDICT_THRESHOLDS.weights.fastForwardWithin15Min,
+  FAST_FORWARD_30M: VERDICT_THRESHOLDS.weights.fastForwardWithin30Min,
+  HIGH_FORWARD_RATIO: VERDICT_THRESHOLDS.weights.highForwardRatio80Pct,
+  MODERATE_FORWARD_RATIO: VERDICT_THRESHOLDS.weights.highForwardRatio50Pct,
+  MULTIPLE_VICTIMS: VERDICT_THRESHOLDS.weights.multipleVictimsBonusPerVictim,
+  NEW_OR_DORMANT: VERDICT_THRESHOLDS.weights.newOrDormantAccount,
+  CASH_OUT_BEHAVIOUR: VERDICT_THRESHOLDS.weights.cashOutBehaviour,
+  STORY_MATCHES: VERDICT_THRESHOLDS.weights.storyMatchesRecords,
+  LONG_NORMAL_HISTORY: VERDICT_THRESHOLDS.weights.longNormalHistory,
+  SIMILAR_PAST_PAYMENTS: VERDICT_THRESHOLDS.weights.similarPastPayments,
+  MERCHANT_PATTERN: VERDICT_THRESHOLDS.weights.merchantPattern,
+  PLAUSIBLE_TRADE: VERDICT_THRESHOLDS.weights.plausibleTrade,
+  STORY_CONTRADICTS: VERDICT_THRESHOLDS.weights.storyContradictsRecords,
+  COMMERCIAL_DISPUTE: VERDICT_THRESHOLDS.weights.commercialDisputeNotTheft,
+};
+
+function inferWeightForReasonCode(code: string, explanation: string): number {
+  if (code in CODE_WEIGHT_MAP) return CODE_WEIGHT_MAP[code]!;
+  if (code === "STATEMENT_CHECK") {
+    return explanation.includes("true") ? -25 : 25;
+  }
+  if (code.startsWith("OFFICER_CORRECTION_")) {
+    return /down|wrong/i.test(explanation)
+      ? VERDICT_THRESHOLDS.weights.officerPriorWrongFreezePenalty
+      : VERDICT_THRESHOLDS.weights.officerPriorFraudPenalty;
+  }
+  return 10;
+}
+
+function normalizeDecisionReasons(raw: unknown): Array<{ code: string; weight: number; explanation: string }> {
+  if (!Array.isArray(raw)) return [];
+  const out: Array<{ code: string; weight: number; explanation: string }> = [];
+  for (const item of raw) {
+    if (item && typeof item === "object" && "code" in item && "explanation" in item) {
+      const obj = item as { code?: unknown; weight?: unknown; explanation?: unknown };
+      const code = String(obj.code ?? "SIGNAL");
+      const explanation = maskPhoneNumbers(String(obj.explanation ?? ""));
+      const weight =
+        typeof obj.weight === "number" ? obj.weight : inferWeightForReasonCode(code, explanation);
+      out.push({ code, weight, explanation });
+    } else if (typeof item === "string") {
+      const idx = item.indexOf(":");
+      const code = idx > 0 ? item.slice(0, idx).trim() : "SIGNAL";
+      const explanation = maskPhoneNumbers(idx > 0 ? item.slice(idx + 1).trim() : item);
+      out.push({
+        code,
+        weight: inferWeightForReasonCode(code, explanation),
+        explanation,
+      });
+    }
+  }
+  return out;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -1382,7 +1439,7 @@ export async function registerPortalRoutes(
 
       return {
         ...d,
-        reasons: Array.isArray(d.reasons) ? sanitizeForLog(d.reasons) : [],
+        reasons: normalizeDecisionReasons(d.reasons),
         unknowns: Array.isArray(d.unknowns) ? sanitizeForLog(d.unknowns) : [],
         applied_corrections: resolvedCorrections,
         restricted: false,
@@ -1757,17 +1814,46 @@ export async function registerPortalRoutes(
       return reply.status(403).send({ error: "FORBIDDEN", message: "Case does not involve your bank." });
     }
 
+    let signalSignature: { accountId: string; tier?: string; reasonCodes: string[] } = {
+      accountId: body.data.accountId,
+      reasonCodes: [],
+    };
+    try {
+      const decLookup = body.data.decisionId
+        ? await pool.query<{ tier: string; reasons: unknown }>(
+            `SELECT tier, reasons FROM case_decisions WHERE decision_id = $1 LIMIT 1`,
+            [body.data.decisionId]
+          )
+        : await pool.query<{ tier: string; reasons: unknown }>(
+            `SELECT tier, reasons FROM case_decisions WHERE case_uid = $1 AND account_id = $2 ORDER BY real_time DESC LIMIT 1`,
+            [caseUid, body.data.accountId]
+          );
+      const decRow = decLookup.rows[0];
+      if (decRow) {
+        signalSignature = {
+          accountId: body.data.accountId,
+          tier: decRow.tier,
+          reasonCodes: normalizeDecisionReasons(decRow.reasons)
+            .map((r) => r.code)
+            .filter((code) => !code.startsWith("OFFICER_CORRECTION_")),
+        };
+      }
+    } catch {
+      // keep minimal signature if lookup unavailable in mocks
+    }
+
     const correctionId = crypto.randomUUID();
     await pool.query(
       `INSERT INTO officer_corrections
          (correction_id, case_uid, decision_id, bank_id, account_id, signal_signature, verdict_was_wrong, suggested_adjustment, reason, created_by_user_id)
-       VALUES ($1, $2, $3, $4, $5, '{}'::jsonb, TRUE, $6, $7, $8)`,
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, TRUE, $7, $8, $9)`,
       [
         correctionId,
         caseUid,
         body.data.decisionId ?? null,
         body.data.bankId,
         body.data.accountId,
+        JSON.stringify(signalSignature),
         body.data.suggestedAdjustment,
         body.data.reason,
         auth.userId,
