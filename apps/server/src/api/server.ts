@@ -74,6 +74,7 @@ export function buildServer(options: CreateServerOptions): ServerHandle {
   // Disable Fastify built-in pino stdout logs so all logging passes through our masked logger.
   const app = Fastify({
     logger: false,
+    trustProxy: true,
     bodyLimit: 1024 * 1024,
   });
 

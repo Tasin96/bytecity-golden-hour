@@ -1,0 +1,54 @@
+databases:
+  - name: golden-hour-db
+    databaseName: golden_hour
+    user: golden_hour
+    plan: free
+
+services:
+  - type: web
+    name: golden-hour
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: PORT
+        value: 10000
+      - key: DATABASE_URL
+        fromDatabase:
+          name: golden-hour-db
+          property: connectionString
+      - key: DATABASE_SSL
+        value: "true"
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: CITY_URL
+        value: http://localhost:12027/v1
+      - key: CITY_KEY
+        value: CHANGE_ME
+      - key: LLM_PROVIDER
+        value: openai-compatible
+      - key: LLM_BASE_URL
+        value: https://tokenharbor.ai/v1
+      - key: LLM_API_KEY
+        value: CHANGE_ME
+      - key: LLM_FAST_MODEL
+        value: claude-haiku-5.5
+      - key: LLM_STRONG_MODEL
+        value: claude-sonnet-5.6
+      - key: SEED_ADMIN_EMAIL
+        value: admin@goldenhour.local
+      - key: SEED_ADMIN_PASSWORD
+        generateValue: true
+      - key: SEED_BCB_EMAIL
+        value: officer@bcb.local
+      - key: SEED_BCB_PASSWORD
+        generateValue: true
+      - key: SEED_NEON_EMAIL
+        value: officer@neon.local
+      - key: SEED_NEON_PASSWORD
+        generateValue: true
