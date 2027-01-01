@@ -1,0 +1,17 @@
+{
+  "name": "golden-hour",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Byte City AI Hackathon Mission 02 - Golden Hour Cross-Bank Fraud Middleware",
+  "scripts": {
+    "dev": "pnpm --filter @golden-hour/server dev",
+    "dev:web": "pnpm --filter @golden-hour/web dev",
+    "build": "pnpm --filter @golden-hour/shared build && pnpm --filter @golden-hour/web build && pnpm --filter @golden-hour/server build",
+    "start": "pnpm --filter @golden-hour/server start",
+    "test": "pnpm -r test",
+    "typecheck": "pnpm -r typecheck"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
