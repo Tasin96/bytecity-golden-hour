@@ -556,6 +556,33 @@ export async function recordCaseDecision(
     cityTime: string | null;
   }
 ): Promise<void> {
+  if (params.accountId) {
+    const prev = await pool.query<{
+      tier: string;
+      score: number;
+      doc_id: string | null;
+      applied_correction_ids: unknown;
+    }>(
+      `SELECT tier, score, doc_id, applied_correction_ids
+       FROM case_decisions
+       WHERE case_uid = $1 AND account_id = $2
+       ORDER BY real_time DESC
+       LIMIT 1`,
+      [params.caseUid, params.accountId]
+    );
+    const last = prev.rows[0];
+    if (
+      last &&
+      last.tier === params.tier &&
+      last.score === params.score &&
+      (last.doc_id ?? null) === (params.docId ?? null) &&
+      JSON.stringify(last.applied_correction_ids ?? []) ===
+        JSON.stringify(params.appliedCorrectionIds)
+    ) {
+      return;
+    }
+  }
+
   await pool.query(
     `INSERT INTO case_decisions
        (decision_id, case_uid, run_uid, account_id, bank_id, tier, score, reasons,

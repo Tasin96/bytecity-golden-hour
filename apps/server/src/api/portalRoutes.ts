@@ -1400,7 +1400,34 @@ export async function registerPortalRoutes(
       }
     }
 
-    const filteredDecisions = decsRes.rows.map((d) => {
+    const freezeBasisByAccount = new Map<string, string>();
+    for (const f of freezesRes.rows as Array<{ account_id: string; basis_doc_id: string; status: string }>) {
+      if (f.account_id && f.basis_doc_id) {
+        freezeBasisByAccount.set(f.account_id.toUpperCase(), f.basis_doc_id);
+      }
+    }
+    for (const a of freezeRequests) {
+      if (a.account_id && a.basis && !freezeBasisByAccount.has(a.account_id.toUpperCase())) {
+        freezeBasisByAccount.set(a.account_id.toUpperCase(), a.basis);
+      }
+    }
+
+    // Deduplicate to latest authoritative decision per account so multi-pass traces never spam 50+ repeated cards
+    const latestDecisionByKey = new Map<string, (typeof decsRes.rows)[number] & { resolvedDocId: string | null }>();
+    for (const d of decsRes.rows) {
+      const key = d.account_id ? String(d.account_id).toUpperCase() : String(d.decision_id);
+      const fallbackDoc =
+        d.doc_id ??
+        (d.account_id ? freezeBasisByAccount.get(String(d.account_id).toUpperCase()) ?? null : null);
+      const existing = latestDecisionByKey.get(key);
+      if (!existing) {
+        latestDecisionByKey.set(key, { ...d, resolvedDocId: fallbackDoc });
+      } else if (!existing.resolvedDocId && fallbackDoc) {
+        existing.resolvedDocId = fallbackDoc;
+      }
+    }
+
+    const filteredDecisions = Array.from(latestDecisionByKey.values()).map((d) => {
       const isOwnDecision = isAdmin || d.bank_id === viewerBank;
       const rawIds: string[] = Array.isArray(d.applied_correction_ids)
         ? d.applied_correction_ids
@@ -1439,6 +1466,7 @@ export async function registerPortalRoutes(
 
       return {
         ...d,
+        doc_id: d.resolvedDocId ?? d.doc_id,
         reasons: normalizeDecisionReasons(d.reasons),
         unknowns: Array.isArray(d.unknowns) ? sanitizeForLog(d.unknowns) : [],
         applied_corrections: resolvedCorrections,
@@ -1579,11 +1607,28 @@ export async function registerPortalRoutes(
         ? "Uncertain"
         : (decsRes.rows[0]?.tier ?? null);
 
+    const permFreezesList = freezesRes.rows.filter((f) => f.status === "ACTIVE" && f.kind === "PERMANENT");
+    const ownActiveFreezes = filteredFreezes.filter((f) => f.status === "ACTIVE");
+    const ownActiveSum = ownActiveFreezes.reduce((s, f) => s + Number(f.amount), 0);
+    const banksPathLabel = Array.from(involvedBanksSet).join(" -> ");
+    const firstClaimSummary =
+      msgsRes.rows
+        .map((m) => (m.extracted_claim as { summary?: string } | null)?.summary)
+        .find((s): s is string => Boolean(s)) ?? null;
+
     const plainSummary = isCustomerBank
-      ? (c.report_to_bank
-          ? maskPhoneNumbers(c.report_to_bank)
-          : `Reported ${reportedAmount.toLocaleString()} Tk stolen from ${c.origin_bank_id}; ${frozenAmount.toLocaleString()} Tk permanently frozen across ${freezesRes.rows.length} freeze record(s).`)
-      : `Cross-bank fraud trace from ${c.origin_bank_id} touching ${viewerBank}. Total case reported amount: ${reportedAmount.toLocaleString()} Tk; your bank freezes active: ${filteredFreezes.filter((f) => f.status === "ACTIVE").reduce((s, f) => s + Number(f.amount), 0).toLocaleString()} Tk.`;
+      ? [
+          firstClaimSummary ? `${firstClaimSummary}.` : null,
+          `Trace across ${banksPathLabel}: ৳${frozenAmount.toLocaleString("en-US")} permanently frozen of ৳${reportedAmount.toLocaleString("en-US")} reported` +
+            (permFreezesList.length > 0
+              ? ` (${permFreezesList.map((f) => `${f.city_freeze_id} on ${f.account_id} under ${f.basis_doc_id}`).join(", ")}).`
+              : "."),
+          tempFrozenAmount > 0 ? `৳${tempFrozenAmount.toLocaleString("en-US")} currently in temporary hold.` : null,
+          c.report_to_bank ? maskPhoneNumbers(c.report_to_bank) : null,
+        ]
+          .filter(Boolean)
+          .join(" ")
+      : `Cross-bank fraud trace from ${c.origin_bank_id} touching ${viewerBank}. Total reported: ৳${reportedAmount.toLocaleString("en-US")}; your bank holds ৳${ownActiveSum.toLocaleString("en-US")} frozen (${ownActiveFreezes.map((f) => `${f.city_freeze_id} on ${f.account_id} under ${f.basis_doc_id}`).join(", ") || "no active freeze"}). Customer messages & files restricted to ${c.origin_bank_id}.`;
 
     return reply.status(200).send({
       case: projected,

@@ -822,6 +822,23 @@ async function processReleaseCase(params: {
       signals.merchantPattern ||
       signals.longNormalHistory);
 
+  // Match bank's release rule before recording decision so decision cites the governing rule document
+  const relCards = selectMatchingRuleCards({
+    cards: ruleContext.cards,
+    runOverrides: ruleContext.runOverrides,
+    withdrawnDocIds: ruleContext.withdrawnDocIds,
+    replacedDocIds: ruleContext.replacedDocIds,
+    issuer: acc.bank,
+    action: "release_freeze",
+    asOfDateIso: cityNowIso,
+  });
+  const releaseRuleDocId =
+    relCards[0]?.basisDocId ??
+    relCards[0]?.docId ??
+    (acc.view === "FULL"
+      ? acc.freezes.find((f) => f.freeze_id === targetFreeze.freezeId)?.basis ?? null
+      : null);
+
   await recordCaseDecision(ctx.pool, {
     caseUid: caseRow.caseUid,
     runUid,
@@ -841,7 +858,7 @@ async function processReleaseCase(params: {
           ]
         : []),
     ],
-    docId: null,
+    docId: releaseRuleDocId,
     evidenceIds: [...updatedEv.checkedAccounts, ...updatedEv.statementIds, ...updatedEv.txIds],
     confidence: appearsLegitimate ? 0.85 : 0.75,
     unknowns,
@@ -871,16 +888,6 @@ async function processReleaseCase(params: {
     return;
   }
 
-  // Match bank's release rule for exact required evidence
-  const relCards = selectMatchingRuleCards({
-    cards: ruleContext.cards,
-    runOverrides: ruleContext.runOverrides,
-    withdrawnDocIds: ruleContext.withdrawnDocIds,
-    replacedDocIds: ruleContext.replacedDocIds,
-    issuer: acc.bank,
-    action: "release_freeze",
-    asOfDateIso: cityNowIso,
-  });
   const reqs = relCards[0]?.requiredEvidence ?? ["ACCOUNT_CHECK", "STATEMENT"];
   const collected = collectEvidenceIdsForRequirements({
     requirements: reqs,
@@ -1532,6 +1539,83 @@ export async function recomputeAndActOnCase(
     });
     const verdict = evaluateAccountVerdict(signals, unknowns, corrections);
 
+    const accountFreezes = freezes.filter(
+      (f) => f.accountId.toUpperCase() === entry.accountId.toUpperCase()
+    );
+    const rejSet = rejectedByAccount.get(entry.accountId.toUpperCase()) ?? new Set();
+
+    // If bank previously rejected INSUFFICIENT_BALANCE on LIMITED account, don't keep blindly re-requesting full stillPresent
+    const targetAmt =
+      rejSet.has("INSUFFICIENT_BALANCE") && acc?.view === "LIMITED"
+        ? 0
+        : entry.recommendedFreezeAmount;
+
+    const pendingConfirmOrTempFreeze = accountFreezes.find(
+      (f) =>
+        f.status === "UNDER_REVIEW" ||
+        ((f.status === "ACTIVE" || f.status === "STARTING") && f.kind === "TEMPORARY")
+    );
+
+    const freezeUpdatedMs = pendingConfirmOrTempFreeze?.updatedAt
+      ? Date.parse(pendingConfirmOrTempFreeze.updatedAt)
+      : NaN;
+    const tempAgeMs = Number.isFinite(freezeUpdatedMs) ? Date.now() - freezeUpdatedMs : 0;
+    const allowRenew =
+      pendingConfirmOrTempFreeze?.kind === "TEMPORARY" &&
+      tempAgeMs >= Math.max(4000, (runMeta.secondsPerMinute ?? 9) * 1000 * 8);
+
+    const wrongChannelActions = outboxActions.filter(
+      (a) =>
+        a.actionType === "REQUEST_FREEZE" &&
+        (a.requestPayload as { account_id?: string }).account_id?.toUpperCase() ===
+          entry.accountId.toUpperCase() &&
+        (a.errorCode === "WRONG_CHANNEL" ||
+          (a.resultPayload as { status?: string; reason?: string } | null)?.reason === "WRONG_CHANNEL")
+    );
+    const wrongNightAttempted = wrongChannelActions.some(
+      (a) => (a.requestPayload as { channel?: string }).channel === "NIGHT"
+    );
+    const wrongDayAttempted = wrongChannelActions.some(
+      (a) => (a.requestPayload as { channel?: string }).channel !== "NIGHT"
+    );
+
+    const effectiveTargetAmount =
+      targetAmt > 0 ? targetAmt : pendingConfirmOrTempFreeze?.amount ?? 0;
+
+    const candidatePlan =
+      effectiveTargetAmount > 0
+        ? planFreezeActionForAccount({
+            ruleContext,
+            bankId: entry.bankId,
+            accountId: entry.accountId,
+            targetAmount: effectiveTargetAmount,
+            cityNowIso: currentCityIso,
+            preferredTxIds: entry.incomingTxIds.length > 0 ? entry.incomingTxIds : [seedTransfer.ref],
+            evidence: updatedEv,
+            existingAccountFreezes: accountFreezes,
+            askedInfos,
+            rejectedReasonsForAccount: rejSet,
+            forceNightChannel: wrongDayAttempted && !wrongNightAttempted,
+            avoidNightChannel: wrongNightAttempted && !wrongDayAttempted,
+            allowRenewTempFreeze: allowRenew,
+          })
+        : null;
+
+    const citedRuleDocId =
+      accountFreezes.find((f) => f.status === "ACTIVE" || f.status === "UNDER_REVIEW")?.basisDocId ??
+      (candidatePlan?.kind === "ACTION" ? candidatePlan.basisDocId : null) ??
+      selectMatchingRuleCards({
+        cards: ruleContext.cards,
+        runOverrides: ruleContext.runOverrides,
+        withdrawnDocIds: ruleContext.withdrawnDocIds,
+        replacedDocIds: ruleContext.replacedDocIds,
+        issuer: entry.bankId,
+        action: "freeze",
+        asOfDateIso: currentCityIso,
+        amount: Math.max(1, entry.stolenIn),
+      })[0]?.basisDocId ??
+      null;
+
     await saveAccountLedgerEntry(ctx.pool, {
       runUid: caseRow.runUid,
       caseUid,
@@ -1551,7 +1635,7 @@ export async function recomputeAndActOnCase(
       tier: verdict.tier,
       score: verdict.score,
       reasons: verdict.reasons,
-      docId: null,
+      docId: citedRuleDocId,
       evidenceIds: entry.incomingTxIds,
       confidence: verdict.tier === "Strong" ? 0.92 : verdict.tier === "Uncertain" ? 0.65 : 0.3,
       unknowns,
@@ -1584,66 +1668,8 @@ export async function recomputeAndActOnCase(
     }
     nonContradictedCount += 1;
 
-    const accountFreezes = freezes.filter(
-      (f) => f.accountId.toUpperCase() === entry.accountId.toUpperCase()
-    );
-    const rejSet = rejectedByAccount.get(entry.accountId.toUpperCase()) ?? new Set();
-
-    // If bank previously rejected INSUFFICIENT_BALANCE on LIMITED account, don't keep blindly re-requesting full stillPresent
-    const targetAmt =
-      rejSet.has("INSUFFICIENT_BALANCE") && acc?.view === "LIMITED"
-        ? 0
-        : entry.recommendedFreezeAmount;
-
-    const pendingConfirmOrTempFreeze = accountFreezes.find(
-      (f) =>
-        f.status === "UNDER_REVIEW" ||
-        ((f.status === "ACTIVE" || f.status === "STARTING") && f.kind === "TEMPORARY")
-    );
-
-    if ((targetAmt > 0 || pendingConfirmOrTempFreeze !== undefined) && !hasInFlight) {
-      const effectiveTargetAmount =
-        targetAmt > 0 ? targetAmt : pendingConfirmOrTempFreeze?.amount ?? 0;
-
-      // Renew active TEMPORARY freeze using real wall-clock age (~8 city minutes since freeze update)
-      const freezeUpdatedMs = pendingConfirmOrTempFreeze?.updatedAt
-        ? Date.parse(pendingConfirmOrTempFreeze.updatedAt)
-        : NaN;
-      const tempAgeMs = Number.isFinite(freezeUpdatedMs) ? Date.now() - freezeUpdatedMs : 0;
-      const allowRenew =
-        pendingConfirmOrTempFreeze?.kind === "TEMPORARY" &&
-        tempAgeMs >= Math.max(4000, (runMeta.secondsPerMinute ?? 9) * 1000 * 8);
-
-      const wrongChannelActions = outboxActions.filter(
-        (a) =>
-          a.actionType === "REQUEST_FREEZE" &&
-          (a.requestPayload as { account_id?: string }).account_id?.toUpperCase() ===
-            entry.accountId.toUpperCase() &&
-          (a.errorCode === "WRONG_CHANNEL" ||
-            (a.resultPayload as { status?: string; reason?: string } | null)?.reason === "WRONG_CHANNEL")
-      );
-      const wrongNightAttempted = wrongChannelActions.some(
-        (a) => (a.requestPayload as { channel?: string }).channel === "NIGHT"
-      );
-      const wrongDayAttempted = wrongChannelActions.some(
-        (a) => (a.requestPayload as { channel?: string }).channel !== "NIGHT"
-      );
-
-      const plan = planFreezeActionForAccount({
-        ruleContext,
-        bankId: entry.bankId,
-        accountId: entry.accountId,
-        targetAmount: effectiveTargetAmount,
-        cityNowIso: currentCityIso,
-        preferredTxIds: entry.incomingTxIds.length > 0 ? entry.incomingTxIds : [seedTransfer.ref],
-        evidence: updatedEv,
-        existingAccountFreezes: accountFreezes,
-        askedInfos,
-        rejectedReasonsForAccount: rejSet,
-        forceNightChannel: wrongDayAttempted && !wrongNightAttempted,
-        avoidNightChannel: wrongNightAttempted && !wrongDayAttempted,
-        allowRenewTempFreeze: allowRenew,
-      });
+    if ((targetAmt > 0 || pendingConfirmOrTempFreeze !== undefined) && !hasInFlight && candidatePlan) {
+      const plan = candidatePlan;
 
       if (plan.kind === "ACTION") {
         await submitCaseAction({

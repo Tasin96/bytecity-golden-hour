@@ -256,13 +256,108 @@ export function CaseDetailPage({ mode }: { mode: "bank" | "admin" }) {
             ))}
           </div>
 
-          {/* Tab 1: Decisions, Unknowns, Freezes & Corrections */}
+          {/* Tab 1: Freezes, Decisions, Unknowns & Corrections */}
           {activeTab === "overview" && (
             <div className="space-y-5">
+              {/* Freezes on this case (Immediate view for officers & judges) */}
+              <div className="space-y-2.5">
+                <h2 className="text-sm font-semibold text-[#111827]">
+                  Freezes ({d.freezes.length})
+                </h2>
+                {d.freezes.length === 0 && d.freezeRequests.length === 0 ? (
+                  <div className="rounded-lg border border-[#E3E7ED] bg-white p-4 text-sm text-[#5B6576]">
+                    No freezes issued for your bank on this case.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto rounded-lg border border-[#E3E7ED] bg-white">
+                    <table className="w-full text-left text-sm">
+                      <thead className="border-b border-[#E3E7ED] bg-[#F7F8FA] text-xs uppercase text-[#5B6576]">
+                        <tr>
+                          <th className="px-3.5 py-2.5">Freeze ID</th>
+                          <th className="px-3.5 py-2.5">Account</th>
+                          <th className="px-3.5 py-2.5 text-right">Amount</th>
+                          <th className="px-3.5 py-2.5">Type</th>
+                          <th className="px-3.5 py-2.5">Status</th>
+                          <th className="px-3.5 py-2.5">Expiry</th>
+                          <th className="px-3.5 py-2.5">Rule Doc</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#E3E7ED]">
+                        {d.freezes.map((f) => {
+                          const state =
+                            f.status === "STARTING"
+                              ? "REQUESTED"
+                              : f.status === "RELEASED"
+                                ? "RELEASED"
+                                : f.status === "LAPSED"
+                                  ? "LAPSED"
+                                  : f.kind === "PERMANENT"
+                                    ? "CONFIRMED"
+                                    : "TEMPORARY";
+                          return (
+                            <tr key={f.freeze_uid}>
+                              <td className="px-3.5 py-2.5 font-mono text-xs font-medium">{f.city_freeze_id}</td>
+                              <td className="px-3.5 py-2.5">
+                                <div className="flex items-center gap-1.5">
+                                  <BankTag bankId={f.bank_id} />
+                                  <span className="font-mono text-xs">{f.account_id}</span>
+                                </div>
+                              </td>
+                              <td className="px-3.5 py-2.5 text-right">
+                                <MoneyText amount={f.amount} />
+                              </td>
+                              <td className="px-3.5 py-2.5 text-xs text-[#5B6576]">{f.kind}</td>
+                              <td className="px-3.5 py-2.5">
+                                <FreezeStatusBadge state={state} />
+                              </td>
+                              <td className="px-3.5 py-2.5">
+                                <ExpiryCountdown confirmByIso={f.confirm_by} />
+                              </td>
+                              <td className="px-3.5 py-2.5">
+                                <DocumentLink docId={f.basis_doc_id} runUid={d.meta.runUid} />
+                              </td>
+                            </tr>
+                          );
+                        })}
+                        {d.freezeRequests
+                          .filter((r) => ["pending", "submitted", "rejected", "unknown", "failed"].includes(r.status))
+                          .map((r) => (
+                            <tr key={r.action_uid}>
+                              <td className="px-3.5 py-2.5 font-mono text-xs text-[#5B6576]">
+                                {r.action_uid.slice(0, 8)}
+                              </td>
+                              <td className="px-3.5 py-2.5">
+                                <div className="flex items-center gap-1.5">
+                                  <BankTag bankId={r.bank_id} />
+                                  <span className="font-mono text-xs">{r.account_id ?? "—"}</span>
+                                </div>
+                              </td>
+                              <td className="px-3.5 py-2.5 text-right">
+                                <MoneyText amount={r.amount} />
+                              </td>
+                              <td className="px-3.5 py-2.5 text-xs text-[#5B6576]">{r.action_type}</td>
+                              <td className="px-3.5 py-2.5">
+                                <FreezeStatusBadge
+                                  state={r.status === "unknown" ? "UNKNOWN" : r.status === "rejected" || r.status === "failed" ? "REJECTED" : "REQUESTED"}
+                                  reason={r.error_code}
+                                />
+                              </td>
+                              <td className="px-3.5 py-2.5 text-xs text-[#5B6576]">—</td>
+                              <td className="px-3.5 py-2.5">
+                                <DocumentLink docId={r.basis} runUid={d.meta.runUid} />
+                              </td>
+                            </tr>
+                          ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
               {/* Decisions */}
               <div className="space-y-3">
                 <h2 className="text-sm font-semibold text-[#111827]">
-                  Account Decisions & Rule Basis
+                  Account Decisions & Rule Basis ({d.decisions.length})
                 </h2>
 
                 {d.decisions.length === 0 ? (
@@ -491,101 +586,6 @@ export function CaseDetailPage({ mode }: { mode: "bank" | "admin" }) {
                   </div>
                 </div>
               )}
-
-              {/* Freezes on this case */}
-              <div className="space-y-2.5">
-                <h2 className="text-sm font-semibold text-[#111827]">
-                  Freezes ({d.freezes.length})
-                </h2>
-                {d.freezes.length === 0 && d.freezeRequests.length === 0 ? (
-                  <div className="rounded-lg border border-[#E3E7ED] bg-white p-4 text-sm text-[#5B6576]">
-                    No freezes issued for your bank on this case.
-                  </div>
-                ) : (
-                  <div className="overflow-x-auto rounded-lg border border-[#E3E7ED] bg-white">
-                    <table className="w-full text-left text-sm">
-                      <thead className="border-b border-[#E3E7ED] bg-[#F7F8FA] text-xs uppercase text-[#5B6576]">
-                        <tr>
-                          <th className="px-3.5 py-2.5">Freeze ID</th>
-                          <th className="px-3.5 py-2.5">Account</th>
-                          <th className="px-3.5 py-2.5 text-right">Amount</th>
-                          <th className="px-3.5 py-2.5">Type</th>
-                          <th className="px-3.5 py-2.5">Status</th>
-                          <th className="px-3.5 py-2.5">Expiry</th>
-                          <th className="px-3.5 py-2.5">Rule Doc</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[#E3E7ED]">
-                        {d.freezes.map((f) => {
-                          const state =
-                            f.status === "STARTING"
-                              ? "REQUESTED"
-                              : f.status === "RELEASED"
-                                ? "RELEASED"
-                                : f.status === "LAPSED"
-                                  ? "LAPSED"
-                                  : f.kind === "PERMANENT"
-                                    ? "CONFIRMED"
-                                    : "TEMPORARY";
-                          return (
-                            <tr key={f.freeze_uid}>
-                              <td className="px-3.5 py-2.5 font-mono text-xs font-medium">{f.city_freeze_id}</td>
-                              <td className="px-3.5 py-2.5">
-                                <div className="flex items-center gap-1.5">
-                                  <BankTag bankId={f.bank_id} />
-                                  <span className="font-mono text-xs">{f.account_id}</span>
-                                </div>
-                              </td>
-                              <td className="px-3.5 py-2.5 text-right">
-                                <MoneyText amount={f.amount} />
-                              </td>
-                              <td className="px-3.5 py-2.5 text-xs text-[#5B6576]">{f.kind}</td>
-                              <td className="px-3.5 py-2.5">
-                                <FreezeStatusBadge state={state} />
-                              </td>
-                              <td className="px-3.5 py-2.5">
-                                <ExpiryCountdown confirmByIso={f.confirm_by} />
-                              </td>
-                              <td className="px-3.5 py-2.5">
-                                <DocumentLink docId={f.basis_doc_id} runUid={d.meta.runUid} />
-                              </td>
-                            </tr>
-                          );
-                        })}
-                        {d.freezeRequests
-                          .filter((r) => ["pending", "submitted", "rejected", "unknown", "failed"].includes(r.status))
-                          .map((r) => (
-                            <tr key={r.action_uid}>
-                              <td className="px-3.5 py-2.5 font-mono text-xs text-[#5B6576]">
-                                {r.action_uid.slice(0, 8)}
-                              </td>
-                              <td className="px-3.5 py-2.5">
-                                <div className="flex items-center gap-1.5">
-                                  <BankTag bankId={r.bank_id} />
-                                  <span className="font-mono text-xs">{r.account_id ?? "—"}</span>
-                                </div>
-                              </td>
-                              <td className="px-3.5 py-2.5 text-right">
-                                <MoneyText amount={r.amount} />
-                              </td>
-                              <td className="px-3.5 py-2.5 text-xs text-[#5B6576]">{r.action_type}</td>
-                              <td className="px-3.5 py-2.5">
-                                <FreezeStatusBadge
-                                  state={r.status === "unknown" ? "UNKNOWN" : r.status === "rejected" || r.status === "failed" ? "REJECTED" : "REQUESTED"}
-                                  reason={r.error_code}
-                                />
-                              </td>
-                              <td className="px-3.5 py-2.5 text-xs text-[#5B6576]">—</td>
-                              <td className="px-3.5 py-2.5">
-                                <DocumentLink docId={r.basis} runUid={d.meta.runUid} />
-                              </td>
-                            </tr>
-                          ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
             </div>
           )}
 

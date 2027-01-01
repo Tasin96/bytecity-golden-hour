@@ -14,5 +14,13 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          reactflow: ["@xyflow/react"],
+          vendor: ["react", "react-dom", "react-router-dom", "@tanstack/react-query", "lucide-react"],
+        },
+      },
+    },
   },
 });

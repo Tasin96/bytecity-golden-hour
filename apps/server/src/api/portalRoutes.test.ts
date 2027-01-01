@@ -384,6 +384,56 @@ async function makeMockPortalApp() {
               city_time: new Date(),
               real_time: new Date(),
             },
+            {
+              decision_id: "55555555-5555-5555-5555-555555555555",
+              account_id: "BC-7777",
+              bank_id: "BCB",
+              tier: "Strong",
+              score: 70,
+              reasons: [{ code: "CASH_OUT_BEHAVIOUR", weight: 25, explanation: "Cash out" }],
+              doc_id: null,
+              evidence_ids: ["TX-1"],
+              confidence: 0.92,
+              unknowns: [],
+              applied_correction_ids: [],
+              city_time: new Date(),
+              real_time: new Date(),
+            },
+            {
+              decision_id: "66666666-6666-6666-6666-666666666666",
+              account_id: "BC-7777",
+              bank_id: "BCB",
+              tier: "Uncertain",
+              score: 40,
+              reasons: [{ code: "FAST_FORWARD_15M", weight: 20, explanation: "Initial pass" }],
+              doc_id: null,
+              evidence_ids: ["TX-1"],
+              confidence: 0.65,
+              unknowns: ["PENDING_ST"],
+              applied_correction_ids: [],
+              city_time: new Date(Date.now() - 60000),
+              real_time: new Date(Date.now() - 60000),
+            },
+          ],
+          rowCount: 3,
+        };
+      }
+      if (s.includes("from freezes where case_uid")) {
+        return {
+          rows: [
+            {
+              freeze_uid: "fz-case-1",
+              city_freeze_id: "FZ-77",
+              bank_id: "BCB",
+              account_id: "BC-7777",
+              amount: 30000,
+              kind: "PERMANENT",
+              basis_doc_id: "BC-M04",
+              status: "ACTIVE",
+              confirm_by: null,
+              created_at: new Date(),
+              updated_at: new Date(),
+            },
           ],
           rowCount: 1,
         };
@@ -617,9 +667,13 @@ describe("Portal Auth, Admin Approval & Notice Guardrails", () => {
     expect(crossJson.messages[0].redacted).toBe(true);
     expect(crossJson.messages[0].text).toBeNull();
     expect(crossJson.evidenceFiles).toEqual([]);
+    expect(crossJson.decisions).toHaveLength(2);
     expect(crossJson.decisions[0].restricted).toBe(true);
     expect(crossJson.decisions[0].reasons).toEqual([]);
     expect(crossJson.decisions[0].account_id).toContain("****");
+    expect(crossJson.decisions[1].account_id).toBe("BC-7777");
+    expect(crossJson.decisions[1].doc_id).toBe("BC-M04");
+    expect(crossJson.decisions[1].score).toBe(70);
     expect(crossJson.case.transfers[0].fromAccount).toBe("NB-****1001");
     expect(crossJson.case.transfers[0].toAccount).toBe("BC-7777");
     expect(crossJson.case.transfers[1].toAccount).toBe("CASH");
