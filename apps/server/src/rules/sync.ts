@@ -179,128 +179,135 @@ export async function syncCityDocuments(params: {
   };
 
   await runWithConcurrency(docs, concurrency, async (doc) => {
-    const authorized = isAuthorizedIssuer(doc.issuer);
-    if (authorized) summary.authorizedDocs += 1;
-    else summary.unauthorizedDocs += 1;
-
-    const existing = existingDocs.get(doc.id);
-    let extractedText = existing?.extracted_text ?? "";
-
-    if (!existing || !extractedText || forceRecompile) {
-      const extracted = await extractTextFromCityDocument({
-        doc,
-        cityClient,
-        llmProvider,
-      });
-      extractedText = extracted.text;
-      if (extracted.downloadedPdf) summary.downloadedPdfs += 1;
-      if (extracted.usedOcr) summary.ocrDocuments += 1;
-      if (extracted.ocrCall) {
-        summary.totalCostUsd += extracted.ocrCall.costUsd;
-        await recordLlmCall(pool, {
-          purpose: `sync_ocr_${doc.id}`,
-          llmCall: extracted.ocrCall,
-        });
-      }
-
-      await pool.query(
-        `INSERT INTO bank_documents
-           (doc_id, issuer, is_authorized_issuer, title, issued_date, effective_date, replaces_doc_id, format, body_text, pdf_base64, extracted_text)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-         ON CONFLICT (doc_id) DO UPDATE SET
-           issuer = EXCLUDED.issuer,
-           is_authorized_issuer = EXCLUDED.is_authorized_issuer,
-           title = EXCLUDED.title,
-           issued_date = EXCLUDED.issued_date,
-           effective_date = EXCLUDED.effective_date,
-           replaces_doc_id = EXCLUDED.replaces_doc_id,
-           format = EXCLUDED.format,
-           body_text = EXCLUDED.body_text,
-           pdf_base64 = COALESCE(EXCLUDED.pdf_base64, bank_documents.pdf_base64),
-           extracted_text = EXCLUDED.extracted_text`,
-        [
-          doc.id,
-          doc.issuer,
-          authorized,
-          doc.title,
-          doc.issued || null,
-          doc.effective || null,
-          doc.replaces || null,
-          extracted.format,
-          doc.body,
-          extracted.pdfBase64,
-          extractedText,
-        ]
-      );
-    }
-
-    if (!authorized) {
-      return;
-    }
-
-    const existingCardCount = compiledCountMap.get(doc.id) ?? 0;
-    if (existingCardCount > 0 && !forceRecompile) {
-      summary.totalRuleCards += existingCardCount;
-      return;
-    }
-
-    const compiled = await compileDocumentToRuleCards(
-      {
-        docId: doc.id,
-        issuer: doc.issuer,
-        title: doc.title,
-        effectiveFrom: doc.effective || null,
-        replacesDocId: doc.replaces || null,
-        text: extractedText,
-      },
-      llmProvider
-    );
-
-    summary.compiledDocs += 1;
-    summary.totalCostUsd += compiled.llmCall.costUsd;
-    await recordLlmCall(pool, {
-      purpose: `sync_compile_${doc.id}`,
-      llmCall: compiled.llmCall,
-    });
-
-    const client = await pool.connect();
     try {
-      await client.query("BEGIN");
-      await client.query(`DELETE FROM rule_cards WHERE doc_id = $1`, [doc.id]);
-      for (const card of compiled.cards) {
-        await client.query(
-          `INSERT INTO rule_cards
-             (card_id, doc_id, issuer, effective_from, effective_to, superseded_by_doc_id,
-              is_fraud_rule, action_allowed, requires_night_channel, conditions, required_evidence,
-              approval_threshold_amount, temp_freeze_minutes, max_freeze_amount, source_quote, raw_card)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12, $13, $14, $15, $16::jsonb)`,
+      const authorized = isAuthorizedIssuer(doc.issuer);
+      if (authorized) summary.authorizedDocs += 1;
+      else summary.unauthorizedDocs += 1;
+
+      const existing = existingDocs.get(doc.id);
+      let extractedText = existing?.extracted_text ?? "";
+
+      if (!existing || !extractedText || forceRecompile) {
+        const extracted = await extractTextFromCityDocument({
+          doc,
+          cityClient,
+          llmProvider,
+        });
+        extractedText = extracted.text;
+        if (extracted.downloadedPdf) summary.downloadedPdfs += 1;
+        if (extracted.usedOcr) summary.ocrDocuments += 1;
+        if (extracted.ocrCall) {
+          summary.totalCostUsd += extracted.ocrCall.costUsd;
+          await recordLlmCall(pool, {
+            purpose: `sync_ocr_${doc.id}`,
+            llmCall: extracted.ocrCall,
+          });
+        }
+
+        await pool.query(
+          `INSERT INTO bank_documents
+             (doc_id, issuer, is_authorized_issuer, title, issued_date, effective_date, replaces_doc_id, format, body_text, pdf_base64, extracted_text)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+           ON CONFLICT (doc_id) DO UPDATE SET
+             issuer = EXCLUDED.issuer,
+             is_authorized_issuer = EXCLUDED.is_authorized_issuer,
+             title = EXCLUDED.title,
+             issued_date = EXCLUDED.issued_date,
+             effective_date = EXCLUDED.effective_date,
+             replaces_doc_id = EXCLUDED.replaces_doc_id,
+             format = EXCLUDED.format,
+             body_text = EXCLUDED.body_text,
+             pdf_base64 = COALESCE(EXCLUDED.pdf_base64, bank_documents.pdf_base64),
+             extracted_text = EXCLUDED.extracted_text`,
           [
-            crypto.randomUUID(),
-            card.docId,
-            card.issuer,
-            card.effectiveFrom || null,
-            card.effectiveTo || null,
-            card.supersededByDocId || null,
-            card.isFraudRule,
-            card.actionAllowed,
-            card.requiresNightChannel,
-            JSON.stringify(card.conditions),
-            JSON.stringify(card.requiredEvidence),
-            card.approvalThresholdAmount,
-            card.tempFreezeMinutes,
-            card.maxFreezeAmount,
-            card.sourceQuote,
-            JSON.stringify(card),
+            doc.id,
+            doc.issuer,
+            authorized,
+            doc.title,
+            doc.issued || null,
+            doc.effective || null,
+            doc.replaces || null,
+            extracted.format,
+            doc.body,
+            extracted.pdfBase64,
+            extractedText,
           ]
         );
       }
-      await client.query("COMMIT");
-      summary.totalRuleCards += compiled.cards.length;
-    } catch (err) {
-      await client.query("ROLLBACK").catch(() => undefined);
-      throw err;
-    } finally {
-      client.release();
+
+      if (!authorized) {
+        return;
+      }
+
+      const existingCardCount = compiledCountMap.get(doc.id) ?? 0;
+      if (existingCardCount > 0 && !forceRecompile) {
+        summary.totalRuleCards += existingCardCount;
+        return;
+      }
+
+      const compiled = await compileDocumentToRuleCards(
+        {
+          docId: doc.id,
+          issuer: doc.issuer,
+          title: doc.title,
+          effectiveFrom: doc.effective || null,
+          replacesDocId: doc.replaces || null,
+          text: extractedText,
+        },
+        llmProvider
+      );
+
+      summary.compiledDocs += 1;
+      summary.totalCostUsd += compiled.llmCall.costUsd;
+      await recordLlmCall(pool, {
+        purpose: `sync_compile_${doc.id}`,
+        llmCall: compiled.llmCall,
+      });
+
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        await client.query(`DELETE FROM rule_cards WHERE doc_id = $1`, [doc.id]);
+        for (const card of compiled.cards) {
+          await client.query(
+            `INSERT INTO rule_cards
+               (card_id, doc_id, issuer, effective_from, effective_to, superseded_by_doc_id,
+                is_fraud_rule, action_allowed, requires_night_channel, conditions, required_evidence,
+                approval_threshold_amount, temp_freeze_minutes, max_freeze_amount, source_quote, raw_card)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12, $13, $14, $15, $16::jsonb)`,
+            [
+              crypto.randomUUID(),
+              card.docId,
+              card.issuer,
+              card.effectiveFrom || null,
+              card.effectiveTo || null,
+              card.supersededByDocId || null,
+              card.isFraudRule,
+              card.actionAllowed,
+              card.requiresNightChannel,
+              JSON.stringify(card.conditions),
+              JSON.stringify(card.requiredEvidence),
+              card.approvalThresholdAmount,
+              card.tempFreezeMinutes,
+              card.maxFreezeAmount,
+              card.sourceQuote,
+              JSON.stringify(card),
+            ]
+          );
+        }
+        await client.query("COMMIT");
+        summary.totalRuleCards += compiled.cards.length;
+      } catch (err) {
+        await client.query("ROLLBACK").catch(() => undefined);
+        throw err;
+      } finally {
+        client.release();
+      }
+    } catch (docErr) {
+      logger.warn("rules", "Failed syncing individual document; continuing remaining docs", {
+        docId: doc.id,
+        error: docErr instanceof Error ? docErr.message : String(docErr),
+      });
     }
   });
 

@@ -39,7 +39,7 @@ async function connectBankWithRetry(
   target: BankConnectTarget,
   retryDelayMs: number
 ): Promise<void> {
-  const maxAttempts = 3;
+  const maxAttempts = 5;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
       const res = await client.connectBank(target.cityRunId, target.bank, target.token);
@@ -60,7 +60,8 @@ async function connectBankWithRetry(
         err,
       });
       if (attempt < maxAttempts) {
-        await new Promise((r) => setTimeout(r, retryDelayMs * attempt));
+        const waitMs = Math.min(2500, retryDelayMs * Math.pow(2, attempt - 1));
+        await new Promise((r) => setTimeout(r, waitMs));
       }
     }
   }

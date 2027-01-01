@@ -154,17 +154,35 @@ export class OpenAiCompatibleLlmProvider implements LlmProvider {
     const primaryModel = options.model ?? this.fastModel;
     try {
       return await this.invokeOnce(primaryModel, messages, options);
-    } catch (primaryErr) {
+    } catch (firstErr) {
+      const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+      if (/HTTP (429|502|503|504)|timeout|abort/i.test(msg)) {
+        await new Promise((r) => setTimeout(r, 700));
+        try {
+          return await this.invokeOnce(primaryModel, messages, options);
+        } catch (retryErr) {
+          if (this.strongModel && this.strongModel !== primaryModel) {
+            logger.warn("llm", "Primary LLM retry failed; escalating to fallback model", {
+              purpose: options.purpose,
+              primaryModel,
+              fallbackModel: this.strongModel,
+              error: retryErr instanceof Error ? retryErr.message : String(retryErr),
+            });
+            return await this.invokeOnce(this.strongModel, messages, options);
+          }
+          throw retryErr;
+        }
+      }
       if (this.strongModel && this.strongModel !== primaryModel) {
         logger.warn("llm", "Primary LLM call failed; retrying with fallback model", {
           purpose: options.purpose,
           primaryModel,
           fallbackModel: this.strongModel,
-          error: primaryErr instanceof Error ? primaryErr.message : String(primaryErr),
+          error: msg,
         });
         return await this.invokeOnce(this.strongModel, messages, options);
       }
-      throw primaryErr;
+      throw firstErr;
     }
   }
 
