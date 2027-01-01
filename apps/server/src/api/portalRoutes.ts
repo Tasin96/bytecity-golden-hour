@@ -166,6 +166,30 @@ function normalizeDecisionReasons(raw: unknown): Array<{ code: string; weight: n
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DUMMY_PASSWORD_HASH = "$2b$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy";
+
+async function isBankInvolvedInCase(
+  pool: DbPool,
+  caseUid: string,
+  bankId: BankId
+): Promise<{ exists: boolean; involved: boolean }> {
+  const res = await pool.query<{ involved: boolean }>(
+    `SELECT (c.origin_bank_id = $2
+             OR EXISTS (SELECT 1 FROM case_account_ledger l WHERE l.case_uid = c.case_uid AND l.bank_id = $2)
+             OR EXISTS (SELECT 1 FROM case_transfers t WHERE t.case_uid = c.case_uid AND (t.from_bank = $2 OR t.to_bank = $2))) AS involved
+     FROM cases c
+     WHERE c.case_uid = $1`,
+    [caseUid, bankId]
+  );
+  if (!res.rows[0]) {
+    return { exists: false, involved: false };
+  }
+  return { exists: true, involved: res.rows[0].involved };
+}
+
+function safeDownloadFilename(rawId: string): string {
+  return rawId.replace(/[^A-Za-z0-9._-]/g, "_") || "file";
+}
 
 async function resolveSelectedRunUid(pool: DbPool, requestedRunUid?: string): Promise<string | null> {
   if (requestedRunUid && UUID_RE.test(requestedRunUid)) {
@@ -184,6 +208,12 @@ function mapUnknownToBankText(
   restrictedBank?: BankId | null
 ): unknown {
   const sanitized = sanitizeForLog(value);
+  if (sanitized && typeof sanitized === "object" && !Array.isArray(sanitized)) {
+    const obj = sanitized as Record<string, unknown>;
+    if ("token" in obj && typeof obj.token === "string") {
+      obj.token = "[REDACTED]";
+    }
+  }
   if (isAdmin || !viewerBank) return sanitized;
   if (typeof sanitized === "string") {
     return maskPhoneNumbers(sanitized);
@@ -205,7 +235,14 @@ function mapUnknownToBankText(
       stepBankRaw &&
       BankIdSchema.safeParse(stepBankRaw).success &&
       stepBankRaw !== viewerBank &&
-      ("action_id" in obj || "freeze_id" in obj || "basis" in obj || "reason" in obj || "message_id" in obj)
+      ("action_id" in obj ||
+        "freeze_id" in obj ||
+        "basis" in obj ||
+        "reason" in obj ||
+        "message_id" in obj ||
+        "message_to_caller" in obj ||
+        "report_to_bank" in obj ||
+        "extractedClaim" in obj)
     ) {
       return {
         restricted: true,
@@ -216,9 +253,23 @@ function mapUnknownToBankText(
     }
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(obj)) {
-      if ((k === "account_id" || k === "accountId") && typeof v === "string") {
+      if (
+        (k === "account_id" ||
+          k === "accountId" ||
+          k === "from_account" ||
+          k === "fromAccount" ||
+          k === "to_account" ||
+          k === "toAccount") &&
+        typeof v === "string"
+      ) {
         const b = inferBankFromAccountId(v);
         out[k] = b && b !== viewerBank ? maskAccountForOtherBank(v) : v;
+      } else if (
+        (k === "message_to_caller" || k === "report_to_bank" || k === "extractedClaim" || k === "text") &&
+        restrictedBank &&
+        restrictedBank !== viewerBank
+      ) {
+        out[k] = `[Restricted to ${restrictedBank}]`;
       } else {
         out[k] = mapUnknownToBankText(v, viewerBank, isAdmin, restrictedBank);
       }
@@ -292,7 +343,11 @@ export async function registerPortalRoutes(
     );
 
     const user = res.rows[0];
-    if (!user || !(await verifyPassword(parsed.data.password, user.password_hash))) {
+    if (!user) {
+      await verifyPassword(parsed.data.password, DUMMY_PASSWORD_HASH);
+      return reply.status(401).send({ error: "INVALID_CREDENTIALS", message: "Invalid email or password." });
+    }
+    if (!(await verifyPassword(parsed.data.password, user.password_hash))) {
       return reply.status(401).send({ error: "INVALID_CREDENTIALS", message: "Invalid email or password." });
     }
 
@@ -321,6 +376,7 @@ export async function registerPortalRoutes(
     reply.setCookie(SESSION_COOKIE, token, {
       httpOnly: true,
       sameSite: "lax",
+      secure: request.protocol === "https",
       path: "/",
       maxAge: 24 * 60 * 60,
     });
@@ -380,8 +436,13 @@ export async function registerPortalRoutes(
     });
   });
 
-  app.post("/api/auth/logout", async (_request, reply) => {
-    reply.clearCookie(SESSION_COOKIE, { path: "/" });
+  app.post("/api/auth/logout", async (request, reply) => {
+    reply.clearCookie(SESSION_COOKIE, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: request.protocol === "https",
+      path: "/",
+    });
     return reply.status(200).send({ ok: true });
   });
 
@@ -743,7 +804,7 @@ export async function registerPortalRoutes(
       const buf = Buffer.from(doc.pdf_base64, "base64");
       return reply
         .header("Content-Type", "application/pdf")
-        .header("Content-Disposition", `inline; filename="${doc.doc_id}.pdf"`)
+        .header("Content-Disposition", `inline; filename="${safeDownloadFilename(doc.doc_id)}.pdf"`)
         .send(buf);
     }
 
@@ -881,41 +942,102 @@ export async function registerPortalRoutes(
     const auth = await requireViewer(request, reply);
     if (!auth) return;
     const { runUid } = request.params as { runUid: string };
+    if (!UUID_RE.test(runUid)) {
+      return reply.status(400).send({ error: "INVALID_ID", message: "Invalid runUid" });
+    }
 
     const bankFilter = auth.viewer.role === "bank_officer" ? auth.viewer.bankId : null;
-    const eventsRes = await pool.query(
-      `SELECT event_n, kind, city_at, payload, received_at
-       FROM inbox_events
-       WHERE run_uid = $1
-       ORDER BY event_n DESC
-       LIMIT 60`,
-      [runUid]
-    );
-
-    const freezesRes = await pool.query(
+    const [eventsRes, freezesRes, ownMsgsRes] = await Promise.all([
+      pool.query<{
+        event_n: number;
+        kind: string;
+        city_at: Date;
+        payload: unknown;
+        received_at: Date;
+      }>(
+        `SELECT event_n, kind, city_at, payload, received_at
+         FROM inbox_events
+         WHERE run_uid = $1
+         ORDER BY event_n DESC
+         LIMIT 60`,
+        [runUid]
+      ),
+      pool.query(
+        bankFilter
+          ? `SELECT city_freeze_id, case_uid, bank_id, account_id, amount, kind, basis_doc_id, status
+             FROM freezes WHERE run_uid = $1 AND bank_id = $2 ORDER BY created_at DESC`
+          : `SELECT city_freeze_id, case_uid, bank_id, account_id, amount, kind, basis_doc_id, status
+             FROM freezes WHERE run_uid = $1 ORDER BY created_at DESC`,
+        bankFilter ? [runUid, bankFilter] : [runUid]
+      ),
       bankFilter
-        ? `SELECT city_freeze_id, case_uid, bank_id, account_id, amount, kind, basis_doc_id, status
-           FROM freezes WHERE run_uid = $1 AND bank_id = $2 ORDER BY created_at DESC`
-        : `SELECT city_freeze_id, case_uid, bank_id, account_id, amount, kind, basis_doc_id, status
-           FROM freezes WHERE run_uid = $1 ORDER BY created_at DESC`,
-      bankFilter ? [runUid, bankFilter] : [runUid]
-    );
+        ? pool.query<{ city_message_id: string }>(
+            `SELECT city_message_id FROM case_messages WHERE run_uid = $1 AND bank_id = $2`,
+            [runUid, bankFilter]
+          )
+        : Promise.resolve({ rows: [] as Array<{ city_message_id: string }> }),
+    ]);
+
+    const ownMessageIds = new Set(ownMsgsRes.rows.map((r) => r.city_message_id));
 
     const sanitizedEvents = eventsRes.rows.map((ev) => {
-      if (!bankFilter) return ev;
+      const safePayload = sanitizeForLog(ev.payload) as Record<string, unknown>;
+      if (ev.kind === "BANK_JOINED" && safePayload && typeof safePayload === "object") {
+        safePayload.token = "[REDACTED]";
+      }
+      if (!bankFilter) {
+        return { ...ev, payload: safePayload };
+      }
       if (ev.kind === "MESSAGE") {
-        const p = ev.payload as { bank?: string; id?: string; at?: string };
+        const p = safePayload as { bank?: string; id?: string; at?: string };
         return {
           event_n: ev.event_n,
           kind: ev.kind,
           city_at: ev.city_at,
           payload:
             p.bank === bankFilter
-              ? ev.payload
+              ? safePayload
               : { kind: "MESSAGE", id: p.id, bank: p.bank, at: p.at, redacted: true },
         };
       }
-      return ev;
+      if (ev.kind === "CALLER_UPDATE") {
+        const p = safePayload as { message_id?: string; info?: string; at?: string };
+        return {
+          event_n: ev.event_n,
+          kind: ev.kind,
+          city_at: ev.city_at,
+          payload:
+            p.message_id && ownMessageIds.has(p.message_id)
+              ? safePayload
+              : { kind: "CALLER_UPDATE", message_id: p.message_id, info: p.info, at: p.at, redacted: true },
+        };
+      }
+      if (ev.kind === "RULE_CHANGE") {
+        const p = safePayload as { bank?: string; withdrawn?: string; at?: string };
+        return {
+          event_n: ev.event_n,
+          kind: ev.kind,
+          city_at: ev.city_at,
+          payload:
+            p.bank === bankFilter
+              ? safePayload
+              : { kind: "RULE_CHANGE", bank: p.bank, withdrawn: p.withdrawn, at: p.at, redacted: true },
+        };
+      }
+      if (ev.kind === "FREEZE_LAPSED" || ev.kind === "TRANSFER_SEEN" || ev.kind === "ACTION_RESULT") {
+        return {
+          event_n: ev.event_n,
+          kind: ev.kind,
+          city_at: ev.city_at,
+          payload: mapUnknownToBankText(safePayload, bankFilter, false, null),
+        };
+      }
+      return {
+        event_n: ev.event_n,
+        kind: ev.kind,
+        city_at: ev.city_at,
+        payload: safePayload,
+      };
     });
 
     return reply.status(200).send({ events: sanitizedEvents, freezes: freezesRes.rows });
@@ -1085,6 +1207,9 @@ export async function registerPortalRoutes(
     if (!auth) return;
 
     const query = request.query as { runUid?: string; status?: string };
+    if (query.runUid && !UUID_RE.test(query.runUid)) {
+      return reply.status(400).send({ error: "INVALID_ID", message: "Invalid runUid" });
+    }
     const bankFilter = auth.viewer.role === "bank_officer" ? auth.viewer.bankId : null;
 
     const whereClauses: string[] = [];
@@ -1174,6 +1299,9 @@ export async function registerPortalRoutes(
     const auth = await requireViewer(request, reply);
     if (!auth) return;
     const { caseUid } = request.params as { caseUid: string };
+    if (!UUID_RE.test(caseUid)) {
+      return reply.status(404).send({ error: "CASE_NOT_FOUND" });
+    }
 
     const caseRes = await pool.query<{
       case_uid: string;
@@ -1540,7 +1668,7 @@ export async function registerPortalRoutes(
           restrictedToBank: null,
         };
       }
-      const customerOnlyStep = /MESSAGE|CLAIM|CALLER|QA_REPLY/i.test(step.step_type);
+      const customerOnlyStep = /MESSAGE|CLAIM|CALLER|QA_REPLY|CASE_CLOSED/i.test(step.step_type);
       if (customerOnlyStep && !isCustomerBank) {
         return {
           step_seq: step.step_seq,
@@ -1615,10 +1743,11 @@ export async function registerPortalRoutes(
       msgsRes.rows
         .map((m) => (m.extracted_claim as { summary?: string } | null)?.summary)
         .find((s): s is string => Boolean(s)) ?? null;
+    const safeFirstClaimSummary = firstClaimSummary ? maskPhoneNumbers(firstClaimSummary) : null;
 
     const plainSummary = isCustomerBank
       ? [
-          firstClaimSummary ? `${firstClaimSummary}.` : null,
+          safeFirstClaimSummary ? `${safeFirstClaimSummary}.` : null,
           `Trace across ${banksPathLabel}: ৳${frozenAmount.toLocaleString("en-US")} permanently frozen of ৳${reportedAmount.toLocaleString("en-US")} reported` +
             (permFreezesList.length > 0
               ? ` (${permFreezesList.map((f) => `${f.city_freeze_id} on ${f.account_id} under ${f.basis_doc_id}`).join(", ")}).`
@@ -1669,6 +1798,9 @@ export async function registerPortalRoutes(
     const auth = await requireViewer(request, reply);
     if (!auth) return;
     const { caseUid, fileId } = request.params as { caseUid: string; fileId: string };
+    if (!UUID_RE.test(caseUid)) {
+      return reply.status(404).send({ error: "CASE_NOT_FOUND" });
+    }
 
     const caseRow = await getCaseByUid(pool, caseUid);
     if (!caseRow) return reply.status(404).send({ error: "CASE_NOT_FOUND" });
@@ -1699,7 +1831,7 @@ export async function registerPortalRoutes(
             : "application/pdf";
         return reply
           .header("Content-Type", contentType)
-          .header("Content-Disposition", `inline; filename="${fileId}"`)
+          .header("Content-Disposition", `inline; filename="${safeDownloadFilename(fileId)}"`)
           .send(Buffer.from(bytes));
       } catch {
         // Fallback to extracted text if Byte City file is unavailable or expired
@@ -1718,6 +1850,9 @@ export async function registerPortalRoutes(
     const auth = await requireViewer(request, reply);
     if (!auth) return;
     const { caseUid } = request.params as { caseUid: string };
+    if (!UUID_RE.test(caseUid)) {
+      return reply.status(404).send({ error: "CASE_NOT_FOUND" });
+    }
     const body = z
       .object({
         urgent: z.boolean().optional(),
@@ -1726,8 +1861,16 @@ export async function registerPortalRoutes(
       .safeParse(request.body);
     if (!body.success) return reply.status(400).send({ error: "INVALID_BODY" });
 
-    const caseRow = await getCaseByUid(pool, caseUid);
-    if (!caseRow) return reply.status(404).send({ error: "CASE_NOT_FOUND" });
+    if (auth.viewer.role !== "admin") {
+      const access = await isBankInvolvedInCase(pool, caseUid, auth.viewer.bankId!);
+      if (!access.exists) return reply.status(404).send({ error: "CASE_NOT_FOUND" });
+      if (!access.involved) {
+        return reply.status(403).send({ error: "FORBIDDEN", message: "Case does not involve your bank." });
+      }
+    } else {
+      const caseRow = await getCaseByUid(pool, caseUid);
+      if (!caseRow) return reply.status(404).send({ error: "CASE_NOT_FOUND" });
+    }
 
     await updateCaseFields(pool, caseUid, body.data);
     return reply.status(200).send({ ok: true });
@@ -1740,6 +1883,9 @@ export async function registerPortalRoutes(
       return reply.status(503).send({ error: "CITY_CLIENT_UNAVAILABLE" });
     }
     const { caseUid } = request.params as { caseUid: string };
+    if (!UUID_RE.test(caseUid)) {
+      return reply.status(404).send({ error: "CASE_NOT_FOUND" });
+    }
     const body = z
       .object({
         type: z.enum(["CONFIRM_FREEZE", "RELEASE_FREEZE"]),
@@ -1828,6 +1974,9 @@ export async function registerPortalRoutes(
     const auth = await requireViewer(request, reply);
     if (!auth) return;
     const { caseUid } = request.params as { caseUid: string };
+    if (!UUID_RE.test(caseUid)) {
+      return reply.status(404).send({ error: "CASE_NOT_FOUND" });
+    }
     const body = z
       .object({
         decisionId: z.string().uuid().optional(),
@@ -1843,19 +1992,11 @@ export async function registerPortalRoutes(
       return reply.status(403).send({ error: "FORBIDDEN", message: "Can only record corrections for your own bank." });
     }
 
-    const involveRes = await pool.query<{ origin_bank_id: BankId; involved: boolean }>(
-      `SELECT c.origin_bank_id,
-              (c.origin_bank_id = $2
-               OR EXISTS (SELECT 1 FROM case_account_ledger l WHERE l.case_uid = c.case_uid AND l.bank_id = $2)
-               OR EXISTS (SELECT 1 FROM case_transfers t WHERE t.case_uid = c.case_uid AND (t.from_bank = $2 OR t.to_bank = $2))) AS involved
-       FROM cases c WHERE c.case_uid = $1`,
-      [caseUid, auth.viewer.bankId ?? body.data.bankId]
-    );
-    const caseAccess = involveRes.rows[0];
-    if (!caseAccess) {
+    const access = await isBankInvolvedInCase(pool, caseUid, auth.viewer.bankId ?? body.data.bankId);
+    if (!access.exists) {
       return reply.status(404).send({ error: "CASE_NOT_FOUND" });
     }
-    if (auth.viewer.role !== "admin" && !caseAccess.involved) {
+    if (auth.viewer.role !== "admin" && !access.involved) {
       return reply.status(403).send({ error: "FORBIDDEN", message: "Case does not involve your bank." });
     }
 

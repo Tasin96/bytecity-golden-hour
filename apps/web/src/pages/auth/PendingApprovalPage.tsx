@@ -26,14 +26,16 @@ export function PendingApprovalPage() {
         </p>
 
         <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
-          <button
-            type="button"
-            onClick={() => refreshUser()}
-            className="inline-flex items-center gap-1.5 rounded-md border border-[#E3E7ED] bg-white px-4 py-2 text-sm font-medium text-[#111827] hover:bg-[#F7F8FA] cursor-pointer"
-          >
-            <RefreshCw className="h-4 w-4 text-[#5B6576]" />
-            <span>Check status</span>
-          </button>
+          {user && (
+            <button
+              type="button"
+              onClick={() => refreshUser()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#E3E7ED] bg-white px-4 py-2 text-sm font-medium text-[#111827] hover:bg-[#F7F8FA] cursor-pointer"
+            >
+              <RefreshCw className="h-4 w-4 text-[#5B6576]" />
+              <span>Check status</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={async () => {
@@ -44,7 +46,7 @@ export function PendingApprovalPage() {
             className="inline-flex items-center gap-1.5 rounded-md bg-[#0F1E33] px-4 py-2 text-sm font-medium text-white hover:bg-[#1E293B] cursor-pointer"
           >
             <LogOut className="h-4 w-4" />
-            <span>Back to Sign in</span>
+            <span>{user ? "Back to Sign in" : "Try Sign in"}</span>
           </button>
         </div>
       </div>

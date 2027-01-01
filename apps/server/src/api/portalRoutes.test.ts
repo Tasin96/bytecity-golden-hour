@@ -228,6 +228,55 @@ async function makeMockPortalApp() {
           rowCount: 1,
         };
       }
+      if (s.includes("as involved") && s.includes("from cases c")) {
+        const uid = String(params[0] ?? "");
+        const bank = String(params[1] ?? "");
+        if (uid === "33333333-3333-3333-3333-333333333333") {
+          return { rows: [{ involved: bank === "NEON" }], rowCount: 1 };
+        }
+        if (uid === "22222222-2222-2222-2222-222222222222") {
+          return { rows: [{ involved: bank === "BCB" || bank === "NEON" }], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      }
+      if (s.includes("from inbox_events")) {
+        return {
+          rows: [
+            {
+              event_n: 1,
+              kind: "BANK_JOINED",
+              city_at: new Date(),
+              payload: { kind: "BANK_JOINED", bank: "NEON", name: "Neon Bank", token: "secret-neon-tok" },
+              received_at: new Date(),
+            },
+            {
+              event_n: 2,
+              kind: "MESSAGE",
+              city_at: new Date(),
+              payload: { kind: "MESSAGE", id: "MSG-BCB-1", bank: "BCB", at: "2027-01-01T23:10:00Z", text: "Call 01712345678" },
+              received_at: new Date(),
+            },
+            {
+              event_n: 3,
+              kind: "MESSAGE",
+              city_at: new Date(),
+              payload: { kind: "MESSAGE", id: "MSG-NEON-1", bank: "NEON", at: "2027-01-01T23:11:00Z", text: "Secret NEON customer text" },
+              received_at: new Date(),
+            },
+            {
+              event_n: 4,
+              kind: "TRANSFER_SEEN",
+              city_at: new Date(),
+              payload: { kind: "TRANSFER_SEEN", account_id: "NB-8899", transfer: { from_account: "NB-8899", to_account: "BC-7777", amount: 15000 } },
+              received_at: new Date(),
+            },
+          ],
+          rowCount: 4,
+        };
+      }
+      if (s.includes("from case_messages where run_uid")) {
+        return { rows: [{ city_message_id: "MSG-BCB-1" }], rowCount: 1 };
+      }
       if (s.includes("from cases where case_uid = $1")) {
         const uid = String(params[0] ?? "");
         if (uid === "33333333-3333-3333-3333-333333333333") {
@@ -715,5 +764,61 @@ describe("Portal Auth, Admin Approval & Notice Guardrails", () => {
     expect(adminOverview.statusCode).toBe(200);
     expect(adminOverview.json().metrics.open_cases).toBe(2);
     expect(adminOverview.json().banks[0].run_connected).toBe(true);
+  });
+
+  it("enforces bank ownership on flags, rejects invalid UUID runUid, and sanitizes /stream events", async () => {
+    const { app } = await makeMockPortalApp();
+
+    const officerLogin = await app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      payload: { email: "officer@bcb.local", password: "bcbpass123" },
+    });
+    const bcbCookie = officerLogin.cookies.find((c) => c.name === "gh_session")!.value;
+
+    // Non-involved bank officer cannot mutate flags on a NEON-only case
+    const badFlag = await app.inject({
+      method: "PATCH",
+      url: "/api/cases/33333333-3333-3333-3333-333333333333/flags",
+      headers: { cookie: `gh_session=${bcbCookie}` },
+      payload: { urgent: true },
+    });
+    expect(badFlag.statusCode).toBe(403);
+
+    // Involved bank officer can update flags on cross-bank case
+    const okFlag = await app.inject({
+      method: "PATCH",
+      url: "/api/cases/22222222-2222-2222-2222-222222222222/flags",
+      headers: { cookie: `gh_session=${bcbCookie}` },
+      payload: { urgent: true },
+    });
+    expect(okFlag.statusCode).toBe(200);
+
+    // Non-UUID query param returns 400 cleanly instead of Postgres 500
+    const badRunQuery = await app.inject({
+      method: "GET",
+      url: "/api/cases?runUid=not-a-uuid",
+      headers: { cookie: `gh_session=${bcbCookie}` },
+    });
+    expect(badRunQuery.statusCode).toBe(400);
+
+    // Run stream redacts join tokens, foreign messages, foreign accounts, and victim phones
+    const streamRes = await app.inject({
+      method: "GET",
+      url: "/api/runs/11111111-1111-1111-1111-111111111111/stream",
+      headers: { cookie: `gh_session=${bcbCookie}` },
+    });
+    expect(streamRes.statusCode).toBe(200);
+    const evs = streamRes.json().events as Array<{ kind: string; payload: Record<string, unknown> }>;
+    const joinEv = evs.find((e) => e.kind === "BANK_JOINED")!;
+    expect(joinEv.payload.token).toBe("[REDACTED]");
+    const ownMsg = evs.find((e) => e.kind === "MESSAGE" && e.payload.id === "MSG-BCB-1")!;
+    expect(String(ownMsg.payload.text)).toContain("[PHONE:**78]");
+    expect(String(ownMsg.payload.text)).not.toContain("01712345678");
+    const foreignMsg = evs.find((e) => e.kind === "MESSAGE" && e.payload.id === "MSG-NEON-1")!;
+    expect(foreignMsg.payload.redacted).toBe(true);
+    expect(foreignMsg.payload.text).toBeUndefined();
+    const txEv = evs.find((e) => e.kind === "TRANSFER_SEEN")!;
+    expect(txEv.payload.account_id).toBe("NB-****8899");
   });
 });

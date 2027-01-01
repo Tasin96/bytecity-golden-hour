@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { CityApiError, type ByteCityClient } from "../city/client.js";
 import type { DbPool } from "../db/pool.js";
-import { reconcileUnknownActions, submitCaseAction } from "./outbox.js";
+import { markOutboxRejected, reconcileUnknownActions, submitCaseAction } from "./outbox.js";
 
 describe("outbox idempotent 504 timeout reconciliation", () => {
   it("records unknown on 504 BANK_TIMEOUT and recovers completed action via same Idempotency-Key + getAction", async () => {
@@ -150,5 +150,24 @@ describe("outbox idempotent 504 timeout reconciliation", () => {
         result: { status: "ACCEPTED", freeze_id: "FZ-1", kind: "PERMANENT" },
       },
     ]);
+  });
+
+  it("marks outbox actions as rejected with error_code when async rejection payload is stored", async () => {
+    const queries: Array<{ sql: string; params: unknown[] }> = [];
+    const mockPool = {
+      query: vi.fn(async (sql: string, params: unknown[] = []) => {
+        queries.push({ sql, params });
+        return { rows: [], rowCount: 1 };
+      }),
+    } as unknown as DbPool;
+
+    await markOutboxRejected(mockPool, "act-uid-1", "POLICE_REPORT_REQUIRED", "Missing GD", {
+      status: "REJECTED",
+      reason: "POLICE_REPORT_REQUIRED",
+    });
+
+    expect(queries).toHaveLength(1);
+    expect(queries[0]!.sql).toContain("status = 'rejected'");
+    expect(queries[0]!.params[1]).toBe("POLICE_REPORT_REQUIRED");
   });
 });

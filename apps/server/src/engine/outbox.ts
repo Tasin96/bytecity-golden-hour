@@ -132,6 +132,25 @@ export async function markOutboxCompleted(
   );
 }
 
+export async function markOutboxRejected(
+  pool: DbPool,
+  actionUid: string,
+  errorCode: string,
+  errorMessage: string,
+  resultPayload: unknown
+): Promise<void> {
+  await pool.query(
+    `UPDATE outbox_actions
+     SET status = 'rejected',
+         error_code = $2,
+         error_message = $3,
+         result_payload = $4::jsonb,
+         updated_at = now()
+     WHERE action_uid = $1`,
+    [actionUid, errorCode, errorMessage.slice(0, 500), JSON.stringify(resultPayload)]
+  );
+}
+
 /**
  * Reconciles `unknown` outbox actions (from 504 BANK_TIMEOUT where no action_id returned)
  * by retrying the SAME Idempotency-Key and checking GET /runs/{run}/actions/{action_id}

@@ -4,7 +4,12 @@ import type { DbPool } from "../db/pool.js";
 import type { InboxStore } from "../events/inbox.js";
 import type { LlmProvider } from "../llm/provider.js";
 import { logger } from "../records/logger.js";
-import { processQueuedJob, sweepTemporaryFreezes, type OrchestratorContext } from "./orchestrator.js";
+import {
+  InFlightActionError,
+  processQueuedJob,
+  sweepTemporaryFreezes,
+  type OrchestratorContext,
+} from "./orchestrator.js";
 
 export interface WorkerOptions {
   pool: DbPool;
@@ -172,15 +177,17 @@ export class InvestigationWorker {
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           const isTransient =
-            err instanceof CityApiError &&
-            (err.statusCode === 503 ||
-              err.statusCode === 504 ||
-              err.statusCode === 429 ||
-              err.errorCode === "CIRCUIT_OPEN" ||
-              err.errorCode === "RUN_NOT_STARTED");
+            err instanceof InFlightActionError ||
+            (err instanceof CityApiError &&
+              (err.statusCode === 503 ||
+                err.statusCode === 504 ||
+                err.statusCode === 429 ||
+                err.errorCode === "CIRCUIT_OPEN" ||
+                err.errorCode === "RUN_NOT_STARTED"));
 
           if (isTransient && job.attempts < 8) {
-            const backoffMs = Math.min(15_000, 1000 * job.attempts);
+            const backoffMs =
+              err instanceof InFlightActionError ? 800 : Math.min(15_000, 1000 * job.attempts);
             logger.warn("worker", "Transient error processing job; rescheduling", {
               workerIdx,
               jobId: job.jobId,

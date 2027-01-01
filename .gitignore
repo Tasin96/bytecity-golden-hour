@@ -27,3 +27,7 @@ Thumbs.db
 # Python (if helper scripts used)
 __pycache__/
 .venv/
+
+# Local judge explanation docs (never push to GitHub)
+explain/
+*.docx

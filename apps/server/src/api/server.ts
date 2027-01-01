@@ -89,6 +89,13 @@ export function buildServer(options: CreateServerOptions): ServerHandle {
   };
 
   app.setErrorHandler((err, _request, reply) => {
+    const pgCode = (err as { code?: unknown }).code;
+    if (pgCode === "22P02") {
+      return reply.status(400).send({
+        error: "INVALID_ID",
+        message: "Malformed identifier syntax",
+      });
+    }
     const statusCode =
       typeof (err as { statusCode?: number }).statusCode === "number"
         ? (err as { statusCode: number }).statusCode
@@ -96,7 +103,7 @@ export function buildServer(options: CreateServerOptions): ServerHandle {
     const message = err instanceof Error ? err.message : "Internal server error";
     logger.error("http", "Unhandled request error", { statusCode, message });
     return reply.status(statusCode >= 400 && statusCode < 600 ? statusCode : 500).send({
-      error: statusCode >= 500 ? "INTERNAL_ERROR" : "BAD_REQUEST",
+      error: statusCode >= 400 && statusCode < 500 ? "BAD_REQUEST" : "INTERNAL_ERROR",
       message: statusCode >= 500 ? "Internal server error" : message,
     });
   });

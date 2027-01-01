@@ -34,6 +34,9 @@ async function main(): Promise<void> {
   if (isPlaceholderSecret(config.CITY_KEY)) {
     logger.warn("boot", "CITY_KEY is not configured yet (still placeholder); POST /events will reject real runs until set.");
   }
+  if (config.NODE_ENV === "production" && isPlaceholderSecret(config.SESSION_SECRET)) {
+    logger.error("boot", "SESSION_SECRET still uses placeholder in production; set a cryptographically strong secret.");
+  }
   if (isPlaceholderSecret(config.DATABASE_URL) || config.DATABASE_URL.includes(":CHANGE_ME@")) {
     throw new Error(
       "DATABASE_URL in .env still uses placeholder password (CHANGE_ME). Set your PostgreSQL password and retry."

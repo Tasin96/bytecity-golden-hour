@@ -14,11 +14,12 @@ import {
 import { z } from "zod";
 import { ByteCityClient, CityApiError } from "../city/client.js";
 import type { DbPool } from "../db/pool.js";
+import { VERDICT_THRESHOLDS } from "../decide/thresholds.js";
 import { evaluateAccountVerdict } from "../decide/verdict.js";
 import type { QueuedJob } from "../events/inbox.js";
 import { extractClaim, parseDeterministicSignals } from "../llm/extract.js";
 import type { LlmProvider } from "../llm/provider.js";
-import { logger } from "../records/logger.js";
+import { logger, sanitizeForLog } from "../records/logger.js";
 import { transcribeScannedPdfWithVision } from "../rules/ocr.js";
 import { extractPdfText } from "../rules/pdf.js";
 import { selectMatchingRuleCards } from "../rules/ruleCards.js";
@@ -26,6 +27,7 @@ import {
   applyRunRuleChange,
   loadRunRuleContext,
   recordLlmCall,
+  syncCityDocuments,
   type RunRuleContext,
 } from "../rules/sync.js";
 import {
@@ -70,12 +72,20 @@ import {
   findOutboxByCityActionId,
   listCaseOutboxActions,
   markOutboxCompleted,
+  markOutboxRejected,
   reconcileUnknownActions,
   submitCaseAction,
   type OutboxActionRow,
 } from "./outbox.js";
 import { generateQuestionReply } from "./qa.js";
 import { buildAccountSignals, wasSimChangedWithin72Hours } from "./signals.js";
+
+export class InFlightActionError extends Error {
+  constructor(actionId: string) {
+    super(`ACTION_RESULT arrived before action ${actionId} was recorded in outbox`);
+    this.name = "InFlightActionError";
+  }
+}
 
 export interface OrchestratorContext {
   pool: DbPool;
@@ -487,6 +497,7 @@ async function processReleaseCase(params: {
   const askedInfos = new Set<string>();
   const rejectedReasons = new Set<string>();
   let issuedOtpCode: string | null = null;
+  let sendCodeFailed = false;
   let callerOtpAnswer: string | null = null;
   let hasLaterPendingAsk = false;
 
@@ -505,9 +516,13 @@ async function processReleaseCase(params: {
       if (info === "ONE_TIME_CODE" && resObj?.status === "AVAILABLE" && resObj.text) {
         callerOtpAnswer = resObj.text;
       }
-    } else if (act.actionType === "SEND_CODE" && act.status === "completed") {
+    } else if (act.actionType === "SEND_CODE") {
       const code = (act.resultPayload as { code?: string } | null)?.code;
-      if (code) issuedOtpCode = code;
+      if (act.status === "completed" && code) {
+        issuedOtpCode = code;
+      } else if (act.status === "rejected" || act.status === "failed") {
+        sendCodeFailed = true;
+      }
     } else if (act.actionType === "RELEASE_FREEZE") {
       const resObj = act.resultPayload as { status?: string; reason?: string } | null;
       if (resObj?.status === "REFUSED" && resObj.reason) rejectedReasons.add(resObj.reason);
@@ -636,7 +651,7 @@ async function processReleaseCase(params: {
       acc.view === "FULL" && wasSimChangedWithin72Hours(acc.sim_changed, cityNowIso);
     const connected = await isBankConnectedInRun(ctx.pool, runUid, acc.bank);
 
-    if (connected && !simChangedRecently && acc.view === "FULL") {
+    if (connected && !simChangedRecently && acc.view === "FULL" && !sendCodeFailed) {
       if (!issuedOtpCode && !outboxActions.some((a) => a.actionType === "SEND_CODE")) {
         await submitCaseAction({
           pool: ctx.pool,
@@ -651,7 +666,7 @@ async function processReleaseCase(params: {
         });
         return;
       }
-      if (!askedInfos.has("ONE_TIME_CODE")) {
+      if (issuedOtpCode && !askedInfos.has("ONE_TIME_CODE")) {
         await submitCaseAction({
           pool: ctx.pool,
           cityClient: ctx.cityClient,
@@ -820,7 +835,8 @@ async function processReleaseCase(params: {
     (verdict.tier === "Contradicted" ||
       signals.similarPastPayments ||
       signals.merchantPattern ||
-      signals.longNormalHistory);
+      signals.longNormalHistory ||
+      (verdict.score <= 10 && !signals.cashOutDetected && !signals.isNewOrDormant));
 
   // Match bank's release rule before recording decision so decision cites the governing rule document
   const relCards = selectMatchingRuleCards({
@@ -1340,6 +1356,7 @@ export async function recomputeAndActOnCase(
   const balancesSnapshot = new Map<string, AccountBalanceSnapshot>();
   let sawCashOutTerminal = false;
 
+  const maxTraceHops = VERDICT_THRESHOLDS.traceMaxHops;
   while (bfsQueue.length > 0) {
     const node = bfsQueue.shift()!;
     if (node.accountId === "CASH") {
@@ -1347,7 +1364,7 @@ export async function recomputeAndActOnCase(
       continue;
     }
     const upperAcc = node.accountId.toUpperCase();
-    if (bfsVisited.has(upperAcc) || node.depth > 5) continue;
+    if (bfsVisited.has(upperAcc) || node.depth > maxTraceHops) continue;
     bfsVisited.add(upperAcc);
 
     const acc = await fetchAccountAndMarkChecked({
@@ -1477,7 +1494,7 @@ export async function recomputeAndActOnCase(
     allKnownTransfers: allEdges,
     balances: balancesSnapshot,
     asOfMs: maxTxMs,
-    maxHops: 5,
+    maxHops: maxTraceHops,
   });
 
   // Sort destination accounts per CN-03: Wallets (DOEL) first, then newest/largest remaining unfrozen balance
@@ -1878,6 +1895,25 @@ export async function processQueuedJob(
   if (!runMeta) return;
 
   if (event.kind === "RUN_STARTED") {
+    if (ctx.llmProvider) {
+      const cardCountRes = await ctx.pool.query<{ cnt: number }>(
+        `SELECT count(*)::int AS cnt FROM rule_cards`
+      );
+      if ((cardCountRes.rows[0]?.cnt ?? 0) === 0) {
+        try {
+          await syncCityDocuments({
+            cityClient: ctx.cityClient,
+            pool: ctx.pool,
+            llmProvider: ctx.llmProvider,
+            concurrency: 4,
+          });
+        } catch (err) {
+          logger.warn("orchestrator", "Fallback rule sync on RUN_STARTED failed", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
     try {
       const runDocs = await ctx.cityClient.listRunDocuments(runMeta.cityRunId);
       for (const d of runDocs) {
@@ -2063,6 +2099,15 @@ export async function processQueuedJob(
   if (event.kind === "ACTION_RESULT") {
     const outbox = await findOutboxByCityActionId(ctx.pool, job.runUid, event.action_id);
     if (!outbox) {
+      const pendingCheck = await ctx.pool.query<{ cnt: number }>(
+        `SELECT count(*)::int AS cnt
+         FROM outbox_actions
+         WHERE run_uid = $1 AND status IN ('pending', 'unknown')`,
+        [job.runUid]
+      );
+      if ((pendingCheck.rows[0]?.cnt ?? 0) > 0) {
+        throw new InFlightActionError(event.action_id);
+      }
       logger.warn("orchestrator", "Received ACTION_RESULT for untracked action_id", {
         actionId: event.action_id,
       });
@@ -2110,9 +2155,10 @@ export async function processQueuedJob(
       isPureQuestionOrSpam(claim, event.text, event.transfer_ref) &&
       claim.intent === "other" &&
       event.customer.accounts.length > 0 &&
-      /\b(taka tulte|withdraw|block|atke|bondho|frozen|freeze|charen|unlock|release|korte parchi na)\b/i.test(
+      (/\b(taka tulte|withdraw|block|blocked|atke|bondho|frozen|freeze|charen|unlock|release|korte parchi na)\b/i.test(
         event.text
-      )
+      ) ||
+        /(টাকা তুলতে|ব্লক|আটকে|বন্ধ|ফ্রিজ|খুলে)/i.test(event.text))
     ) {
       try {
         const custAcc = await ctx.cityClient.getAccount(
@@ -2161,48 +2207,54 @@ export async function processQueuedJob(
       return;
     }
 
-    // Match against existing cases in run (same caller, matching TX, or co-caller naming the victim)
-    const matchInfo = await findOpenCasesMatchingClaimOrAccount(ctx.pool, {
-      runUid: job.runUid,
-      txRefs: claim.transaction_ids,
-      customerId: event.customer.id,
-      accountIds: [...event.customer.accounts, ...claim.account_ids],
-      claimText: event.text,
-      claimAmount: claim.amount,
-    });
-
-    const openDuplicateTx = matchInfo.duplicateTxCases.find((c) => c.status !== "closed");
-    const targetExistingOpen =
-      claim.intent !== "release_request"
-        ? matchInfo.sameCallerOpenCase ?? openDuplicateTx ?? matchInfo.coCallerNamedCase ?? null
-        : null;
-
-    let caseRow: CaseRow;
-    if (targetExistingOpen && targetExistingOpen.cityCaseId) {
-      await ctx.cityClient.addMessageToCase(
-        runMeta.cityRunId,
-        targetExistingOpen.cityCaseId,
-        event.id
-      );
-      caseRow = targetExistingOpen;
-    } else {
-      const opened = await ctx.cityClient.openCase(runMeta.cityRunId, [event.id]);
-      caseRow = await createOrFindCaseForMessage(ctx.pool, {
+    // Match & bind message under a fast per-run intake lock so concurrent workers never open duplicate Byte City cases
+    const intake = await withCaseLock(`run-intake:${job.runUid}`, async () => {
+      const matchInfo = await findOpenCasesMatchingClaimOrAccount(ctx.pool, {
         runUid: job.runUid,
-        cityCaseId: opened.case_id,
-        originBankId: event.bank,
-        victimCustomerId: event.customer.id,
-        victimAccountId: event.customer.accounts[0] ?? null,
-        totalStolenAmount: claim.amount ?? 0,
+        txRefs: claim.transaction_ids,
+        customerId: event.customer.id,
+        accountIds: [...event.customer.accounts, ...claim.account_ids],
+        claimText: event.text,
+        claimAmount: claim.amount,
       });
-    }
 
-    await saveCaseMessage(ctx.pool, {
-      runUid: job.runUid,
-      caseUid: caseRow.caseUid,
-      event,
-      extractedClaim: claim,
+      const openDuplicateTx = matchInfo.duplicateTxCases.find((c) => c.status !== "closed");
+      const targetExistingOpen =
+        claim.intent !== "release_request"
+          ? matchInfo.sameCallerOpenCase ?? openDuplicateTx ?? matchInfo.coCallerNamedCase ?? null
+          : null;
+
+      let resolvedCaseRow: CaseRow;
+      if (targetExistingOpen && targetExistingOpen.cityCaseId) {
+        await ctx.cityClient.addMessageToCase(
+          runMeta.cityRunId,
+          targetExistingOpen.cityCaseId,
+          event.id
+        );
+        resolvedCaseRow = targetExistingOpen;
+      } else {
+        const opened = await ctx.cityClient.openCase(runMeta.cityRunId, [event.id]);
+        resolvedCaseRow = await createOrFindCaseForMessage(ctx.pool, {
+          runUid: job.runUid,
+          cityCaseId: opened.case_id,
+          originBankId: event.bank,
+          victimCustomerId: event.customer.id,
+          victimAccountId: event.customer.accounts[0] ?? null,
+          totalStolenAmount: claim.amount ?? 0,
+        });
+      }
+
+      await saveCaseMessage(ctx.pool, {
+        runUid: job.runUid,
+        caseUid: resolvedCaseRow.caseUid,
+        event,
+        extractedClaim: claim,
+      });
+
+      return { caseRow: resolvedCaseRow, matchInfo };
     });
+
+    const { caseRow, matchInfo } = intake;
 
     for (const c of extraction.llmCalls) {
       await recordLlmCall(ctx.pool, {
@@ -2293,20 +2345,40 @@ async function applyActionResultPayload(params: {
   cityTime?: string | null;
 }): Promise<void> {
   const { ctx, runUid, cityRunId, outbox, cityActionId, result, cityTime = null } = params;
-  if (outbox.status === "completed") return;
+  if (outbox.status === "completed" || outbox.status === "rejected") return;
 
-  await markOutboxCompleted(ctx.pool, outbox.actionUid, result);
+  const safeResult = sanitizeForLog(result);
+  const resAny = (safeResult ?? {}) as Record<string, unknown>;
+  const asyncRejected =
+    resAny.status === "REJECTED" || resAny.status === "REFUSED";
+  const asyncReason =
+    typeof resAny.reason === "string"
+      ? resAny.reason
+      : asyncRejected
+        ? String(resAny.status)
+        : null;
+
+  if (asyncRejected && asyncReason) {
+    await markOutboxRejected(
+      ctx.pool,
+      outbox.actionUid,
+      asyncReason,
+      `${outbox.actionType} ${String(resAny.status).toLowerCase()}: ${asyncReason}`,
+      safeResult
+    );
+  } else {
+    await markOutboxCompleted(ctx.pool, outbox.actionUid, safeResult);
+  }
+
   await appendCaseTimeline(ctx.pool, {
     runUid,
     caseUid: outbox.caseUid,
     stepType: `RESULT_${outbox.actionType}`,
     cityTime,
     input: { actionId: cityActionId },
-    result,
-    status: "completed",
+    result: safeResult,
+    status: asyncRejected ? "rejected" : "completed",
   });
-
-  const resAny = (result ?? {}) as Record<string, unknown>;
   if (outbox.actionType === "WATCH_ACCOUNT" && typeof resAny.account_id === "string") {
     await upsertWatch(ctx.pool, {
       runUid,

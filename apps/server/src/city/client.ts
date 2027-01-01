@@ -44,6 +44,13 @@ class KeyedRateLimiter {
       if (recent.length < this.maxPerSecond) {
         recent.push(now);
         this.timestamps.set(bucketKey, recent);
+        if (this.timestamps.size > 64) {
+          for (const [k, list] of this.timestamps.entries()) {
+            if (k !== bucketKey && list.every((t) => now - t >= 1000)) {
+              this.timestamps.delete(k);
+            }
+          }
+        }
         return;
       }
       const oldest = recent[0]!;
@@ -173,18 +180,37 @@ export class ByteCityClient {
   }
 
   private async downloadBinary(path: string, bucketKey: string): Promise<Uint8Array> {
-    await this.rateLimiter.waitTurn(bucketKey);
-    const res = await fetch(`${this.baseUrl}${path}`, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${this.cityKey}` },
-      signal: AbortSignal.timeout(Math.max(this.timeoutMs, 15_000)),
-    });
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new CityApiError(res.status, `HTTP_${res.status}`, errText.slice(0, 300));
+    let attempt = 0;
+    while (attempt < 3) {
+      attempt += 1;
+      await this.rateLimiter.waitTurn(bucketKey);
+      let res: Response;
+      try {
+        res = await fetch(`${this.baseUrl}${path}`, {
+          method: "GET",
+          headers: { Authorization: `Bearer ${this.cityKey}` },
+          signal: AbortSignal.timeout(Math.max(this.timeoutMs, 15_000)),
+        });
+      } catch (err) {
+        throw new CityApiError(
+          504,
+          "BANK_TIMEOUT",
+          err instanceof Error ? err.message : "Network timeout downloading file"
+        );
+      }
+      if ((res.status === 429 || res.status === 503) && attempt < 3) {
+        logger.warn("city", "Transient error downloading binary; retrying", { path, status: res.status, attempt });
+        await new Promise((r) => setTimeout(r, 400 * attempt));
+        continue;
+      }
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new CityApiError(res.status, `HTTP_${res.status}`, errText.slice(0, 300));
+      }
+      const buf = await res.arrayBuffer();
+      return new Uint8Array(buf);
     }
-    const buf = await res.arrayBuffer();
-    return new Uint8Array(buf);
+    throw new CityApiError(429, "SLOW_DOWN", "Exceeded binary download retries");
   }
 
   async listAllDocuments(): Promise<CityDocument[]> {
@@ -206,7 +232,21 @@ export class ByteCityClient {
   }
 
   async downloadAttachmentUrl(attachmentUrl: string, bucketKey: string = "documents"): Promise<Uint8Array> {
-    const cleanPath = attachmentUrl.startsWith("/") ? attachmentUrl : `/${attachmentUrl}`;
+    const trimmed = attachmentUrl.trim();
+    let cleanPath: string;
+    if (/^https?:\/\//i.test(trimmed)) {
+      const parsed = new URL(trimmed);
+      const expected = new URL(this.baseUrl);
+      if (parsed.origin !== expected.origin) {
+        throw new CityApiError(400, "UNTRUSTED_ATTACHMENT_ORIGIN", "Refusing attachment from external origin");
+      }
+      cleanPath = `${parsed.pathname}${parsed.search}`;
+    } else {
+      cleanPath = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+    }
+    if (cleanPath.startsWith("//") || cleanPath.includes("..")) {
+      throw new CityApiError(400, "INVALID_ATTACHMENT_PATH", "Unsafe attachment path rejected");
+    }
     return this.downloadBinary(cleanPath, bucketKey);
   }
 

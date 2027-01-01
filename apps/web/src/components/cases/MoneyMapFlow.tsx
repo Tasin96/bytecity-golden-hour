@@ -144,12 +144,15 @@ export function MoneyMapFlow({
 }) {
   const { nodes, edges, bankSummaries } = useMemo(() => {
     const accountMap = new Map<string, ProjectedAccountNode>();
+    const ledgerAccountIds = new Set<string>();
     for (const acc of accounts) {
       accountMap.set(acc.accountId, acc);
+      ledgerAccountIds.add(acc.accountId);
     }
 
     for (const tx of transfers) {
-      if (!accountMap.has(tx.fromAccount)) {
+      const existingFrom = accountMap.get(tx.fromAccount);
+      if (!existingFrom) {
         accountMap.set(tx.fromAccount, {
           accountId: tx.fromAccount,
           bankId: tx.fromBankId,
@@ -159,17 +162,27 @@ export function MoneyMapFlow({
           frozenAmount: 0,
           verdict: null,
         });
+      } else if (!ledgerAccountIds.has(tx.fromAccount)) {
+        existingFrom.stolenOut += tx.amount;
       }
-      if (!accountMap.has(tx.toAccount)) {
+
+      const existingTo = accountMap.get(tx.toAccount);
+      if (!existingTo) {
+        const isCash = tx.toAccount === "CASH" || tx.toBankId === "CASH";
         accountMap.set(tx.toAccount, {
           accountId: tx.toAccount,
           bankId: tx.toBankId,
           stolenIn: tx.amount,
           stolenOut: 0,
-          stillPresent: 0,
+          stillPresent: isCash ? tx.amount : 0,
           frozenAmount: 0,
           verdict: null,
         });
+      } else if (!ledgerAccountIds.has(tx.toAccount)) {
+        existingTo.stolenIn += tx.amount;
+        if (tx.toAccount === "CASH" || tx.toBankId === "CASH") {
+          existingTo.stillPresent += tx.amount;
+        }
       }
     }
 
@@ -328,8 +341,9 @@ export function MoneyMapFlow({
       </div>
 
       {/* React Flow canvas */}
-      <div className="h-[520px] w-full rounded-lg border border-[#E3E7ED] bg-white overflow-hidden">
+      <div data-theme="light" className="light h-[520px] w-full rounded-lg border border-[#E3E7ED] bg-white overflow-hidden">
         <ReactFlow
+          className="light bg-white"
           nodes={nodes}
           edges={edges}
           nodeTypes={NODE_TYPES}
